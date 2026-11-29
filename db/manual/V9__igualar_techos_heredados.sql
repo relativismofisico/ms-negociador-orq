@@ -11,6 +11,10 @@
 --   4. exceso (consumido > plantilla) en cupo_oferta_exceso (V7), igual que P-19; una vez por (oferta, proveedor, versión);
 --   5. verificación: 0 <= disponible <= techo en todas las filas; si no, SIGNAL.
 -- Idempotente: una segunda corrida no cambia ningún valor. Requiere la V6 y la V7.
+-- Transacción propia (solo en esta copia manual; Flyway ya revierte la suya): los pasos 1 a 4 van dentro de
+-- START TRANSACTION. COMMIT solo si pasan las invariantes del paso 5; si no, ROLLBACK y SIGNAL. Cualquier otro error SQL
+-- también hace ROLLBACK (EXIT HANDLER) y se vuelve a lanzar. Así, corrido con autocommit, no queda ningún UPDATE a medias.
+-- La tabla de respaldo se crea antes, fuera de la transacción (es DDL); si se revierte, su respaldo de esta corrida también.
 CREATE TABLE IF NOT EXISTS cupos_respaldo_v9_negociador (
   corrida         DATETIME(6)   NOT NULL,
   id              BIGINT        NOT NULL,
@@ -31,6 +35,12 @@ CREATE PROCEDURE v9n_igualar_techos()
 BEGIN
   DECLARE v_corrida DATETIME(6) DEFAULT NOW(6);
   DECLARE v_n INT DEFAULT 0;
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION
+  BEGIN
+    ROLLBACK;
+    RESIGNAL;
+  END;
+  START TRANSACTION;
   IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE()
              AND table_name = 'indirect_funder_offer') THEN
     -- 1. respaldo
@@ -81,10 +91,12 @@ BEGIN
     SELECT COUNT(*) INTO v_n FROM indirect_funder_offer_supplier_quota
      WHERE current_quota < 0 OR current_quota > original_quota;
     IF v_n > 0 THEN
-      SET @v9n_msg = CONCAT('V9 negociador detenida: invariantes de cupo indirecto rotas (', v_n, ')');
+      ROLLBACK;
+      SET @v9n_msg = CONCAT('V9 negociador detenida y revertida: invariantes de cupo indirecto rotas (', v_n, ')');
       SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @v9n_msg;
     END IF;
   END IF;
+  COMMIT;
 END$$
 DELIMITER ;
 

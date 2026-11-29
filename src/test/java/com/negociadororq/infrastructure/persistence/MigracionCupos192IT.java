@@ -210,8 +210,11 @@ class MigracionCupos192IT {
         correrManual("V6__oferta_cupo_propagacion.sql", "historial_v9_v6");
         correrManual("V7__cupo_oferta_exceso.sql", "historial_v9_v7");
         List<Map<String, Object>> antes = valores();
-        assertThat(Files.readString(Path.of("db/manual/V9__igualar_techos_heredados.sql")))
-                .isEqualTo(Files.readString(Path.of("src/main/resources/db/migration/V9__igualar_techos_heredados.sql")));
+        // La copia manual agrega su propia transacción (para correrla con autocommit); el resto de las sentencias es el
+        // mismo que el de Flyway.
+        assertThat(sinTransaccionPropia(Files.readString(Path.of("db/manual/V9__igualar_techos_heredados.sql"))))
+                .isEqualTo(sinTransaccionPropia(Files.readString(
+                        Path.of("src/main/resources/db/migration/V9__igualar_techos_heredados.sql"))));
 
         correrManual("V9__igualar_techos_heredados.sql", "historial_v9_a");
 
@@ -252,6 +255,43 @@ class MigracionCupos192IT {
             }
         }
         assertThat(valores()).isEqualTo(antes);
+    }
+
+    /**
+     * Corrección 3a (corrida 1 de cierre): si las invariantes fallan, la V9 manual hace ROLLBACK de su propia transacción;
+     * no queda ningún UPDATE aplicado, ni exceso ni respaldo de esa corrida.
+     */
+    @Test
+    void v9_manual_revierte_todo_si_las_invariantes_fallan() throws IOException {
+        baseAnterior();
+        jdbc.execute("CREATE TABLE indirect_funder_offer (id BIGINT PRIMARY KEY, supplier_quota_template DECIMAL(19,2),"
+                + " cupo_version BIGINT NOT NULL DEFAULT 0)");
+        jdbc.update("INSERT INTO indirect_funder_offer VALUES (1, 10000.00, 2), (2, NULL, 0)");
+        jdbc.update("INSERT INTO indirect_funder_offer_supplier_quota (offer_id, supplier_id, quota, current_quota,"
+                + " original_quota) VALUES (1, 1, 8000.00, 8000.00, 8000.00), (2, 2, 500.00, 200.00, 500.00)");
+        correrManual("V5__cupos_decimal_19_2.sql", "historial_v9r_v5");
+        correrManual("V6__oferta_cupo_propagacion.sql", "historial_v9r_v6");
+        correrManual("V7__cupo_oferta_exceso.sql", "historial_v9r_v7");
+        // oferta 2 sin plantilla: la V9 no toca su fila, que se rompe a propósito (disponible 600 > techo 500) después
+        // de la V5, que tiene su propia guarda de invariantes
+        jdbc.update("UPDATE indirect_funder_offer_supplier_quota SET current_quota = 600.00 WHERE supplier_id = 2");
+        List<Map<String, Object>> antes = valores();
+
+        assertThatThrownBy(() -> correrManual("V9__igualar_techos_heredados.sql", "historial_v9r_a"))
+                .hasStackTraceContaining("detenida y revertida");
+
+        assertThat(valores()).isEqualTo(antes);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM cupo_oferta_exceso", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM cupos_respaldo_v9_negociador", Integer.class)).isZero();
+    }
+
+    /** Las sentencias de la V9 sin comentarios ni la transacción propia de la copia manual (3a). */
+    private static String sinTransaccionPropia(String sql) {
+        return sql.replace("V9 negociador detenida y revertida:", "V9 negociador detenida:").lines()
+                .filter(l -> !l.trim().startsWith("--"))
+                .filter(l -> !List.of("DECLARE EXIT HANDLER FOR SQLEXCEPTION", "BEGIN", "ROLLBACK;", "RESIGNAL;", "END;",
+                        "START TRANSACTION;", "COMMIT;").contains(l.trim()))
+                .reduce("", (x, y) -> x + "\n" + y);
     }
 
     private static void filaV9(Map<String, Object> f, String techo, String disponible) {
