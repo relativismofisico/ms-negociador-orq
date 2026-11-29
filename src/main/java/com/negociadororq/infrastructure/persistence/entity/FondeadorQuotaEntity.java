@@ -54,10 +54,10 @@ public class FondeadorQuotaEntity {
     @Column(name = "supplier_current_quota", precision = 19, scale = 2)
     private BigDecimal supplierCurrentQuota;
 
-    @Column(name = "payer_rate")
+    @Column(name = "payer_rate", precision = 10, scale = 4)
     private BigDecimal payerRate;
 
-    @Column(name = "supplier_rate")
+    @Column(name = "supplier_rate", precision = 10, scale = 4)
     private BigDecimal supplierRate;
 
     @Column(name = "estado")
@@ -78,7 +78,7 @@ public class FondeadorQuotaEntity {
     @Column(name = "rentabilidad_minima_activa")
     private Boolean rentabilidadMinimaActiva;
 
-    @Column(name = "rentabilidad_minima")
+    @Column(name = "rentabilidad_minima", precision = 10, scale = 4)
     private BigDecimal rentabilidadMinima;
 
     @Column(name = "tipo_descuento")
@@ -87,7 +87,7 @@ public class FondeadorQuotaEntity {
     @Column(name = "tipo_tasa")
     private String tipoTasa;
 
-    @Column(name = "tarifa_plena")
+    @Column(name = "tarifa_plena", precision = 10, scale = 4)
     private BigDecimal tarifaPlena;
 
     @Column(name = "vigencia_descuento")
@@ -96,7 +96,7 @@ public class FondeadorQuotaEntity {
     @Column(name = "dias_vigencia")
     private Integer diasVigencia;
 
-    @Column(name = "porcentaje_reserva")
+    @Column(name = "porcentaje_reserva", precision = 10, scale = 4)
     private BigDecimal porcentajeReserva;
 
     // Optimistic locking: dos negociaciones concurrentes contra el mismo fondeador
