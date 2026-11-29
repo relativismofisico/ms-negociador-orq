@@ -25,6 +25,16 @@ class MallaTasaConversionP16Test {
     static final Path REFERENCIA = Path.of("src/test/resources/malla-p16/conversion-referencia.csv");
     static final String[] TIPOS = {"TASA_EFECTIVA_ANUAL", "TASA_MES_VENCIDO", "TASA_MES_ANTICIPADO"};
 
+    /**
+     * Diferencia aceptada por John (J-33, 2026-11-29): 99,9999 % mes anticipado. El double perdía precisión (MV
+     * 99.999.899,9971 %); el valor exacto es 0,999999 / 0,000001 = 999.999, es decir, MV 99.999.900,0000 %. La EA es
+     * astronómica en los dos casos. Formato: referencia -> actual.
+     */
+    static final List<String> DIFERENCIAS_ESPERADAS = List.of("TASA_MES_ANTICIPADO;99.9999;"
+            + "99999999965493240000000000000000000000000000000000000000000000000000000000.0000;99999899.9971;99.9999 -> "
+            + "TASA_MES_ANTICIPADO;99.9999;"
+            + "100000000000000000000000000000000000000000000000000000000000000000000000000.0000;99999900.0000;99.9999");
+
     static List<String> generar() {
         TasaConversionServiceImpl servicio = new TasaConversionServiceImpl();
         List<String> filas = new ArrayList<>();
@@ -50,6 +60,23 @@ class MallaTasaConversionP16Test {
             }
         }
         return filas;
+    }
+
+    @Test
+    void la_potencia_decimal_reproduce_la_malla_de_conversion() throws IOException {
+        List<String> referencia = Files.readAllLines(REFERENCIA, StandardCharsets.UTF_8);
+        List<String> actual = generar();
+        List<String> diferencias = new ArrayList<>();
+        for (int i = 0; i < referencia.size(); i++) {
+            if (!referencia.get(i).equals(actual.get(i))) {
+                diferencias.add(referencia.get(i) + " -> " + actual.get(i));
+            }
+        }
+        Files.createDirectories(Path.of("build/malla-p16"));
+        Files.write(Path.of("build/malla-p16/conversion-diferencias.txt"), diferencias, StandardCharsets.UTF_8);
+        assertThat(actual).hasSameSizeAs(referencia);
+        assertThat(diferencias).as("conversiones distintas de la referencia (build/malla-p16/conversion-diferencias.txt)")
+                .isEqualTo(DIFERENCIAS_ESPERADAS);
     }
 
     @Test
