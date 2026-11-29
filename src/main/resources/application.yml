@@ -61,10 +61,10 @@ spring:
 topics:
   liquidacion: liquidacion.solicitada
   otp-request: otp.requested
-  otp-validate: otp.validate
-  otp-validate-response: otp.validate.response
   notificacion-email: notificacion.email
   liquidacion-fallida: liquidacion.fallida
+  # Fase 28d (P-19): cambio del cupo por proveedor de una oferta indirecta (outbox de ms-registroempresa-neg)
+  cupo-oferta-indirecta: cupoOfertaIndirectaCambiadaTopic
 
 negociacion:
   dias-minimos-vencimiento: 10
@@ -117,6 +117,9 @@ management:
 # Secreto HMAC sin valor por defecto: el arranque falla si falta la variable o si no es Base64 de
 # 48 a 63 bytes (ver README, "Variables de entorno requeridas").
 security:
+  # Fase 28d (H): secreto de servicio (Base64, 48-63 bytes, el mismo en todos los servicios) para el JWT con que
+  # negociador valida el OTP en ms-security-util. Sin valor por defecto: se exige al usarlo.
+  act-as-operario-service-secret: ${ACT_AS_OPERARIO_SERVICE_SECRET:}
   jwt:
     secret: ${JWT_SECRET}
   # Cuenta de servicio de ms-liquidador-neg (Basic Auth): usuario y hash bcrypt por entorno, sin default. El arranque
@@ -195,3 +198,59 @@ logging:
 # Log de auditoría (ms-commons-util → ms-auditoria-util), publicado por el outbox. auditoria.enabled=false lo apaga.
 auditoria:
   topic: ${AUDITORIA_TOPIC:auditoria.accion}
+  # Fase 28d (A2): toda la auditoría (y los correos de la reversión, plantillas A y B) sale por el outbox JDBC de
+  # ms-commons-util, tabla outbox_negociador (V4; en qa/prod db/manual/V4). Relay con ack, reintentos con backoff hasta
+  # max-intentos (10) y después FALLIDO, que se conserva (nunca se borra solo; gauges outbox.* y log de alerta).
+  # Limpieza: los ENVIADO con más de retencion (30 días) se borran cada intervalo-limpieza (1 h), bajo ShedLock.
+  outbox:
+    enabled: ${AUDITORIA_OUTBOX_ENABLED:true}
+    almacen: jdbc
+    jdbc:
+      tabla: ${AUDITORIA_OUTBOX_JDBC_TABLA:outbox_negociador}
+    retencion: ${AUDITORIA_OUTBOX_RETENCION:P30D}
+    timeout-ack: ${AUDITORIA_OUTBOX_TIMEOUT_ACK:PT30S}
+
+# Fase 28d (H): validación del OTP por HTTP en ms-security-util (POST /auth/internal/otp/validacion).
+otp:
+  validacion:
+    security-base-url: ${SECURITY_UTIL_BASE_URL:}
+    timeout: ${OTP_VALIDACION_TIMEOUT:PT3S}
+
+# Fase 28d, opción A: reconciliador único de operacion_pendiente.
+operaciones:
+  reconciliador:
+    intervalo: ${OPERACIONES_RECONCILIADOR_INTERVALO:PT1M}
+    gracia: ${OPERACIONES_RECONCILIADOR_GRACIA:PT2M}
+    concesion: ${OPERACIONES_RECONCILIADOR_CONCESION:PT5M}
+    lote: 50
+    # Tomas del reconciliador antes de pasar la operación a REVISION_MANUAL ([OPERACION-PENDIENTE-ATASCADA]).
+    max-intentos: ${OPERACIONES_RECONCILIADOR_MAX_INTENTOS:10}
+
+# Fase 28d: el outbox Mongo viejo. El código tecleado ya no pasa por él (A1/A1b). Los enviados se borran a los 30 días;
+# los fallidos no se borran nunca: se conservan para revisión manual, con la alerta [OUTBOX-FALLIDO] cada 10 min.
+outbox:
+  limpieza:
+    retencion-dias: ${OUTBOX_LIMPIEZA_RETENCION_DIAS:30}
+  fallidos:
+    alerta-cron: ${OUTBOX_FALLIDOS_ALERTA_CRON:0 */10 * * * *}
+
+# Fase 28d (A4): seguimiento de cada solicitud de liquidación hasta su resultado, sin revertir por tiempo. Cada
+# `intervalo` se reenvía el mismo evento (hasta `reenvios`); después se pide al liquidador "cancelar si no procesada"
+# (hasta `max-cancelaciones`) y, agotado, la operación pasa a REVISION_MANUAL ([OPERACION-PENDIENTE-ATASCADA]) sin correo.
+liquidacion:
+  seguimiento:
+    intervalo: ${LIQUIDACION_SEGUIMIENTO_INTERVALO:PT15M}
+    reenvios: ${LIQUIDACION_SEGUIMIENTO_REENVIOS:4}
+    max-cancelaciones: ${LIQUIDACION_SEGUIMIENTO_MAX_CANCELACIONES:8}
+    lote: ${LIQUIDACION_SEGUIMIENTO_LOTE:50}
+  # POST /internal/liquidaciones/cancelacion de ms-liquidador-neg con el JWT de servicio. Sin valor por defecto de la URL:
+  # sin ella la cancelación falla como "liquidador no disponible" y, pasado el tope, la operación queda en revisión.
+  cancelacion:
+    base-url: ${LIQUIDADOR_BASE_URL:}
+    timeout: ${LIQUIDACION_CANCELACION_TIMEOUT:PT5S}
+
+# Fase 28d (P-19): consumo idempotente de commons (marca en evento_procesado, la tabla compartida que crean las V11 de
+# registro y la V9 de security) para el cambio de cupo de la oferta indirecta.
+consumo-idempotente:
+  enabled: ${CONSUMO_IDEMPOTENTE_ENABLED:true}
+  almacen: jdbc

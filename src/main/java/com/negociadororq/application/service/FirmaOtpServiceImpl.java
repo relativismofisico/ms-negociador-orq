@@ -10,6 +10,7 @@ import java.util.Optional;
 
 import com.negociadororq.application.exception.ConflictoException;
 import com.negociadororq.application.exception.RecursoNoEncontradoException;
+import com.negociadororq.application.exception.RolNoPermitidoException;
 import com.negociadororq.application.port.output.AlertaFirmaOutputPort;
 import com.negociadororq.application.port.output.ClockPort;
 import com.negociadororq.application.port.output.PendingOtpOutputPort;
@@ -33,8 +34,9 @@ import lombok.extern.java.Log;
  *       transitorio: queda en {@code OTP_VALIDADO} con el intento contado y lo reintenta el reconciliador.</li>
  *   <li>{@code ENDOSO_DUPLICADO} (el actor ya firmó con otro OTP): la solicitud se descarta, con log
  *       {@code [ENDOSO-DUPLICADO]} y su contador (sin datos del OTP), y sin aviso a la empresa.</li>
- *   <li>Duplicados de {@code otp.validate.response}: una solicitud ya FIRMADA o un evento sin solicitud activa se ignoran;
- *       la firma de cada factura es idempotente por {@code (otpId, factura)} en el endoso.</li>
+ *   <li>Validaciones repetidas (dos confirmaciones simultáneas del mismo actor): una solicitud ya terminada o sin
+ *       solicitud activa se ignora; la firma de cada factura es idempotente por {@code (otpId, factura)} en el
+ *       endoso.</li>
  * </ul>
  */
 @Log
@@ -75,7 +77,10 @@ public class FirmaOtpServiceImpl implements FirmaOtpService {
 
     @Override
     public void procesarValidacion(final OtpValidatedEvent event) {
-        final Optional<PendingOtp> encontrada = pendingOtpPort.findByIdNegociacion(event.getIdNegociacion());
+        // Fase 28d (2.9): por la clave natural con la empresa y el operador del evento (respaldo por negociación solo si
+        // hay una sola solicitud activa que encaje; con varias, [OTP-AMBIGUO] y no se firma).
+        final Optional<PendingOtp> encontrada = pendingOtpPort.findByClave(event.getIdNegociacion(), event.getRutEmpresa(),
+                event.getRutOperador());
         if (encontrada.isEmpty()) {
             log.info(String.format("[OTP-SIN-PENDIENTE] negociación %s otpId %s: no hay solicitud activa (duplicado o tardío), "
                     + "se ignora.", event.getIdNegociacion(), event.getOtpId()));
@@ -90,6 +95,14 @@ public class FirmaOtpServiceImpl implements FirmaOtpService {
         }
         if (!event.isValido()) {
             rechazado(event, pending);
+            return;
+        }
+        // Fase 28d (A1): con la solicitud ya terminada (FIRMADO, FALLO_FIRMA o ROL_NO_PERMITIDO) no se vuelve a firmar:
+        // un fallo se repetiría con otra alerta y otro aviso a la empresa. Desde la A1b la validación tiene un solo
+        // camino (HTTP); esto queda como defensa ante dos confirmaciones simultáneas del mismo actor.
+        if (!EstadoFirmaOtp.activa(pending.getEstado())) {
+            log.info(String.format("[OTP-VALIDACION-REPETIDA] negociación %s otpId %s: la solicitud ya está en %s, se ignora.",
+                    event.getIdNegociacion(), event.getOtpId(), pending.getEstado()));
             return;
         }
         if (EstadoFirmaOtp.OTP_VALIDADO.name().equals(pending.getEstado())
@@ -140,6 +153,14 @@ public class FirmaOtpServiceImpl implements FirmaOtpService {
     private void firmar(final PendingOtp pending) {
         try {
             aprobacion.aprobarInterno(pending);
+        } catch (RolNoPermitidoException e) {
+            pending.setEstado(EstadoFirmaOtp.ROL_NO_PERMITIDO.name());
+            pending.setOtp(null);
+            pending.setUltimoError(e.getCodigo());
+            pending.setFechaActualizacion(clock.now());
+            pendingOtpPort.save(pending);
+            alerta.rolNoPermitido(pending.getIdNegociacion(), pending.getRutEmpresa(), e.getTipoOperacion(), e.getRol());
+            return;
         } catch (ConflictoException e) {
             if (ENDOSO_DUPLICADO.equals(e.getCodigo())) {
                 alerta.endosoDuplicado(pending.getIdNegociacion());

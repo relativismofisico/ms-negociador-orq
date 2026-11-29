@@ -24,6 +24,8 @@ public class PendingOtp {
     private String id;
     private String idNegociacion;
     private String rutEmpresa;
+    /** Fase 28d (2.9): operador que pidió el OTP (copiado de la solicitud); parte de la clave natural. */
+    private String rutOperador;
     private String rolActor;
     private String ip;
     @ToString.Exclude
@@ -50,6 +52,12 @@ public class PendingOtp {
     private String otpId;
     /** Fase 28c: instante de la validación en security. */
     private Instant fechaValidacion;
+
+    /**
+     * Fase 28d (P-09): operador(es) INACTIVO(s) de la misma empresa que tenían la firma pendiente cuando este operador la
+     * pidió (la firma queda a nombre de este operador; esta es la traza del reemplazo). Null si no reemplaza a nadie.
+     */
+    private String reemplazaA;
     /** Fase 28c: intentos de firma fallidos por causas transitorias. */
     private Integer intentosFirma;
     /** Fase 28c: último error de firma (clase y mensaje, sin datos del OTP). */
@@ -61,6 +69,12 @@ public class PendingOtp {
      * solicitud. Un reintento (reconciliador o reentrega de Kafka) no los vuelve a escribir.
      */
     private List<String> efectosEmitidos;
+    /**
+     * Fase 28d (H): respuestas definitivas de security a la validación por HTTP de este pendiente; es el {@code n} de la
+     * clave de idempotencia {@code idNegociacion|rutEmpresa|rutOperador|n}. Solo crece (nunca se reinicia al refrescar
+     * o reemplazar la solicitud). Un timeout, un 5xx o un 503 no lo avanzan. null = 0.
+     */
+    private Integer respuestasOtp;
 
     /** En el toString() el valor sale como {@code ***}: nunca en logs. Lo invoca el toString() que genera Lombok. */
     @ToString.Include(name = "otp")

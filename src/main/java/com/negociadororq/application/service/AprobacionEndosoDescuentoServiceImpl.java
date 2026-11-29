@@ -1,6 +1,5 @@
 package com.negociadororq.application.service;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -8,12 +7,13 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import com.negociadororq.application.dto.AprobacionFacturaRequestDto;
 import com.negociadororq.application.dto.AprobacionRequestDto;
 import com.negociadororq.application.dto.AprobacionResponseDto;
-import com.negociadororq.application.dto.ConfirmacionOtpRequestDto;
 import com.negociadororq.application.exception.ConflictoException;
 import com.negociadororq.application.exception.RecursoNoEncontradoException;
 import com.negociadororq.application.exception.ReglaDeNegocioException;
+import com.negociadororq.application.exception.RolNoPermitidoException;
 import com.negociadororq.application.port.output.ClockPort;
 import com.negociadororq.application.port.output.CompanyOutputPort;
 import com.negociadororq.application.port.output.EndosoOutputPort;
@@ -23,6 +23,8 @@ import com.negociadororq.application.port.output.FacturaPatchOutputPort;
 import com.negociadororq.application.port.output.FondeadorQuotaOutputPort;
 import com.negociadororq.application.port.output.NegociacionOutputPort;
 import com.negociadororq.application.port.output.PendingOtpOutputPort;
+import com.negociadororq.application.port.output.ResultadoSolicitudOtp;
+import com.negociadororq.application.port.output.TransaccionMongoOutputPort;
 import com.negociadororq.application.port.output.UserOutputPort;
 import com.negociadororq.domain.enums.EstadoEndoso;
 import com.negociadororq.domain.enums.EstadoFirma;
@@ -30,19 +32,18 @@ import com.negociadororq.domain.enums.EstadoNegociacion;
 import com.negociadororq.domain.enums.RolActor;
 import com.negociadororq.domain.event.LiquidacionSolicitadaEvent;
 import com.negociadororq.domain.event.OtpRequestEvent;
-import com.negociadororq.domain.event.OtpValidateRequestEvent;
 import com.negociadororq.domain.model.AprobacionActorDto;
 import com.negociadororq.domain.model.AprobacionFacturaRequest;
 import com.negociadororq.domain.model.AprobacionRequest;
-import com.negociadororq.domain.model.Company;
 import com.negociadororq.domain.model.Endoso;
 import com.negociadororq.domain.model.EstadoFirmaOtp;
 import com.negociadororq.domain.model.Factura;
 import com.negociadororq.domain.model.FacturaNegociada;
-import com.negociadororq.domain.model.FondeadorAsignacion;
 import com.negociadororq.domain.model.Negociacion;
 import com.negociadororq.domain.model.Operacion;
 import com.negociadororq.domain.model.PendingOtp;
+import com.negociadororq.domain.model.ReferenciaFactura;
+import com.negociadororq.domain.model.TipoOperacionPendiente;
 import com.negociadororq.domain.model.User;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.java.Log;
@@ -59,7 +60,8 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
     private final FacturaPatchOutputPort facturaPatchPort;
     private final EndosoPatchOutputPort endosoPatchPort;
     private final OutboxService outboxService;
-    private final CupoReversionService cupoReversionService;
+    /** Fase 28d (A2): reversión exacta de lo descontado al crear la negociación. */
+    private final ReversionExactaService reversionExacta;
     private final CompanyOutputPort companyPort;
     private final FondeadorQuotaOutputPort fondeadorQuotaPort;
     private final FacturaOutputPort facturaPort;
@@ -71,24 +73,60 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
     private final DocumentoEndosoService documentoEndosoService;
     private final ClockPort clock;
     private final String topicRequestOtp;
-    private final String topicValidateOtp;
     private final String topicLiquidacionSolicitada;
     private final AuditoriaNegociacionService auditoria;
+    /** Fase 28d (A4): seguimiento de la solicitud de liquidación hasta su resultado. */
+    private final SeguimientoLiquidacionService seguimientoLiquidacion;
+    /** Fase 28d (A5): la firma final y la solicitud de liquidación van en una transacción Mongo. */
+    private final TransaccionMongoOutputPort transaccionMongo;
+
+    /** Fase 28d (A5): la factura venció (el job ganó) antes de completar la firma; no se pide la liquidación. */
+    public static final String FACTURA_VENCIDA = "FACTURA_VENCIDA";
 
     /** Fase 28c: efectos que van al outbox viejo, marcados en la solicitud ({@link PendingOtp#getEfectosEmitidos()}). */
     static final String EFECTO_LIQUIDACION = "LIQUIDACION:";
     static final String EFECTO_LIQUIDACION_FALLIDA = "LIQUIDACION_FALLIDA:";
     static final String EFECTO_CORREO_FIRMA = "CORREO_FIRMA";
+    /** Fase 28d: código de la firma única por empresa. */
+    static final String CODIGO_FIRMA_EMPRESA_YA_REALIZADA = "FIRMA_EMPRESA_YA_REALIZADA";
+    private static final java.util.concurrent.atomic.AtomicLong REEMPLAZOS = new java.util.concurrent.atomic.AtomicLong();
 
     @Override
     public void solicitarOtp(AprobacionRequestDto request) {
 
-        AprobacionRequest domainRequest = mapToDomainRequest(request);
+        // Fase 28d (2.10): el rol se resuelve en el servidor por el RUT sobre las facturas de la solicitud (el que
+        // manda el cliente no es de fiar). Si no aprueba este tipo de operación, no se crea el pendiente ni se pide
+        // el OTP.
+        Negociacion negociacion = negociacionPort.findById(request.getIdNegociacion())
+                .orElseThrow(() -> new RecursoNoEncontradoException(
+                        "Negociación no encontrada: " + request.getIdNegociacion(), "NEGOCIACION_NO_ENCONTRADA"));
+        List<String> numeros = Optional.ofNullable(request.getFacturas()).orElse(List.of()).stream()
+                .map(AprobacionFacturaRequestDto::getNumeroFactura).toList();
+        String rol = exigirRolPermitido(negociacion, request.getRutEmpresa(), numeros, true).name();
+        if (request.getRolActor() != null && !rol.equalsIgnoreCase(request.getRolActor())) {
+            log.warning(String.format("[ROL-CLIENTE-DISTINTO] negociación %s: el cliente envió el rol %s y el servidor "
+                    + "resolvió %s; se usa el del servidor.", request.getIdNegociacion(), request.getRolActor(), rol));
+        }
+
+        AprobacionRequest domainRequest = mapToDomainRequest(request, rol);
+        // Fase 28d (P-09): un operador desactivado no firma (su JWT puede no haber vencido)
+        exigirOperadorActivo(request.getRutOperador());
+
+        // Fase 28d (firma única): una firma por empresa. Si la empresa ya aprobó estas facturas, u otro operador suyo
+        // tiene la firma en curso o ya firmó, no se pide otro OTP.
+        if (empresaYaAprobo(negociacion, request.getRutEmpresa(), numeros)
+                || pendingOtpPort.existeFirmaDeOtroOperador(request.getIdNegociacion(), request.getRutEmpresa(),
+                        request.getRutOperador())) {
+            throw new ConflictoException("Tu empresa ya firmó esta solicitud o tiene una firma en curso de otro usuario.",
+                    CODIGO_FIRMA_EMPRESA_YA_REALIZADA);
+        }
 
         PendingOtp pending = PendingOtp.builder()
                 .idNegociacion(request.getIdNegociacion())
                 .rutEmpresa(request.getRutEmpresa())
-                .rolActor(request.getRolActor())
+                .rutOperador(request.getRutOperador())
+                .rolActor(rol)
+                .reemplazaA(reemplazaAInactivos(request))
                 .request(domainRequest)
                 // Si este método corre, el CompanyOwnershipGuard del controller ya
                 // pasó (es la única vía de entrada): marca de trazabilidad que se
@@ -99,7 +137,21 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
                 .build();
         auditoria.completarSolicitud(pending);
 
-        pendingOtpPort.save(pending);
+        // Fase 28d (2.9): una sola solicitud por (negociación, empresa, operador), con alta atómica.
+        ResultadoSolicitudOtp resultado = pendingOtpPort.registrarSolicitud(pending);
+        switch (resultado.tipo()) {
+            case FIRMA_EN_CURSO -> throw new ConflictoException("Ya hay una firma en curso para tu solicitud.",
+                    "FIRMA_EN_CURSO");
+            case YA_FIRMADA -> throw new ConflictoException(
+                    "Tu empresa ya firmó esta solicitud o tiene una firma en curso de otro usuario.",
+                    CODIGO_FIRMA_EMPRESA_YA_REALIZADA);
+            case REEMPLAZADA -> log.warning(String.format("[OTP-REEMPLAZO] negociación %s: la solicitud anterior del mismo "
+                    + "operador estaba en %s y se reemplaza por una nueva. Reemplazos desde el arranque: %d",
+                    request.getIdNegociacion(), resultado.estadoAnterior(), REEMPLAZOS.incrementAndGet()));
+            default -> {
+                // NUEVA o REFRESCADA: se pide el OTP
+            }
+        }
 
         outboxService.guardarEvento(
                 request.getIdNegociacion(),
@@ -108,13 +160,13 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
                         .idNegociacion(request.getIdNegociacion())
                         .rutEmpresa(request.getRutEmpresa())
                         .rutOperador(request.getRutOperador())
-                        .rolActor(request.getRolActor())
+                        .rolActor(rol)
                         .fechaSolicitud(clock.now())
                         .build()
         );
     }
 
-    private AprobacionRequest mapToDomainRequest(AprobacionRequestDto dto) {
+    private AprobacionRequest mapToDomainRequest(AprobacionRequestDto dto, String rol) {
         List<AprobacionFacturaRequest> facturas;
         if (dto.getFacturas() == null) {
             facturas = new ArrayList<>();
@@ -128,35 +180,9 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
                 dto.getIdNegociacion(),
                 dto.getRutOperador(),
                 dto.getRutEmpresa(),
-                dto.getRolActor(),
+                rol,
                 facturas,
                 dto.getObservacion()
-        );
-    }
-
-    @Override
-    public void confirmarOtp(ConfirmacionOtpRequestDto request) {
-        // Fase 28c: precondición. Sin una solicitud que espere el código (o de otra empresa) no se manda a validar:
-        // el código no viaja si no hay nada que firmar.
-        PendingOtp pending = pendingOtpPort.findByIdNegociacion(request.getIdNegociacion())
-                .filter(p -> EstadoFirmaOtp.esperandoCodigo(p.getEstado()))
-                .orElseThrow(() -> new ConflictoException(
-                        "No hay una solicitud de OTP pendiente para la negociación " + request.getIdNegociacion(),
-                        "OTP_SIN_SOLICITUD_PENDIENTE"));
-        if (pending.getRutEmpresa() != null && !pending.getRutEmpresa().equals(request.getRutEmpresa())) {
-            throw new ConflictoException("La solicitud de OTP pendiente es de otra empresa",
-                    "OTP_SIN_SOLICITUD_PENDIENTE");
-        }
-        outboxService.guardarEvento(
-                request.getIdNegociacion(),
-                topicValidateOtp,
-                OtpValidateRequestEvent.builder()
-                        .idNegociacion(request.getIdNegociacion())
-                        .rutEmpresa(request.getRutEmpresa())
-                        .rutOperador(request.getRutOperador())
-                        .otp(request.getOtp())
-                        .ipAprobacion(request.getIpAprobacion())
-                        .build()
         );
     }
 
@@ -169,6 +195,12 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
         Negociacion negociacion = negociacionPort.findById(request.getIdNegociacion())
                 .orElseThrow(() -> new RecursoNoEncontradoException(
                         "Negociación no encontrada: " + request.getIdNegociacion(), "NEGOCIACION_NO_ENCONTRADA"));
+
+        // Fase 28d (2.10): misma regla que en solicitarOtp, antes de estampar firmas o registrar aprobaciones (p. ej.
+        // pendientes creados antes del cambio). El llamador deja el pendiente en ROL_NO_PERMITIDO sin tocar cupos.
+        // Las facturas que no están en la negociación siguen como antes: se reportan como error en la respuesta.
+        exigirRolPermitido(negociacion, request.getRutEmpresa(),
+                request.getFacturas().stream().map(AprobacionFacturaRequest::getNumeroFactura).toList(), false);
 
         List<String> errores = new ArrayList<>();
         int yaAplicadas = 0;
@@ -230,6 +262,16 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
                         negociacion, negociacion.getId(), factura.getNumeroFactura(), request.getRutOperador());
             }
 
+            // Fase 28d (firma única): reclamo atómico de la firma de la empresa sobre esta factura; otro OTP de la
+            // misma empresa (otro operador, a la vez) no estampa un segundo bloque.
+            String otpFirma = Optional.ofNullable(pending.getOtpId()).orElse(pending.getId());
+            if (!endosoPatchPort.reclamarFirmaEmpresa(request.getIdNegociacion(), factura.getNumeroFactura(),
+                    request.getRutEmpresa(), otpFirma)) {
+                throw new ConflictoException(
+                        "El actor " + request.getRutEmpresa() + " ya realizó el endoso para la factura "
+                                + factura.getNumeroFactura(), "ENDOSO_DUPLICADO");
+            }
+
             firmaEndosoService.firmarPdfEndoso(
                     request.getIdNegociacion(), factura, pending, request.getRutEmpresa(),
                     request.getRutOperador(), rolActor, factReq.isAprobado(), request.getObservacion());
@@ -242,7 +284,7 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
 
             actualizarEstadosFacturaEndosoNegociacion(
                     negociacion, negociacion.getId(), factura,
-                    negociacion.getTipoOperacion(), request.getRutOperador(), pending);
+                    negociacion.getTipoOperacion(), request.getRutOperador(), pending, errores);
         }
 
         if (yaAplicadas > 0 && yaAplicadas == request.getFacturas().size()) {
@@ -280,7 +322,8 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
                                                            FacturaNegociada factura,
                                                            Operacion tipoOperacion,
                                                            String rutOperador,
-                                                           PendingOtp pending) {
+                                                           PendingOtp pending,
+                                                           List<String> errores) {
 
         Set<RolActor> actoresRequeridos = obtenerActoresRequeridos(tipoOperacion.getTipo());
 
@@ -293,14 +336,15 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
             String motivoError = "La factura " + factura.getNumeroFactura()
                     + " fue rechazada durante el proceso de aprobación/endoso";
 
-            revertirCupos(factura, tipoOperacion, factura.getRutProveedor(), rutOperador);
+            revertirCupos(idNegociacion, factura, motivoError);
             String efectoFallida = EFECTO_LIQUIDACION_FALLIDA + factura.getNumeroFactura();
             if (!yaEmitido(pending, efectoFallida)) {
                 notificacionService.notificarLiquidacionFallida(negociacion, factura.getNumeroFactura(), motivoError);
                 marcarEmitido(pending, efectoFallida);
             }
-            facturaPatchPort.actualizarEstadosPorNoFactura(
-                    factura.getNumeroFactura(), EstadoFirma.RECHAZADA, EstadoNegociacion.RECHAZADA);
+            // Fase 28d (A5): si el job ya la venció, queda VENCIDA (la reversión es la misma, una sola vez).
+            facturaPatchPort.actualizarEstadosSiNoVencida(
+                    ResolutorFactura.referencia(factura), EstadoFirma.RECHAZADA, EstadoNegociacion.RECHAZADA);
             factura.setEstadoFirma(EstadoFirma.RECHAZADA);
             factura.setEstadoNegociacion(EstadoNegociacion.RECHAZADA);
             actualizarEstadoEndosoGrupal(negociacion, idNegociacion, factura.getNumeroFactura());
@@ -337,13 +381,39 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
                         + "se escribió en un intento anterior de esta aprobación; no se repite.", idNegociacion,
                         factura.getNumeroFactura()));
             } else {
+                ReferenciaFactura ref = ResolutorFactura.referencia(factura);
                 LiquidacionSolicitadaEvent event = new LiquidacionSolicitadaEvent(
                         idNegociacion, rutOperador, factura.getNumeroFactura(), operacion, clock.now(),
-                        Boolean.TRUE.equals(pending.getValidadoEnOrigen()), pending.getRequestId());
+                        Boolean.TRUE.equals(pending.getValidadoEnOrigen()), pending.getRequestId(),
+                        ref.cufe(), ref.rutProveedor(), ref.rutPagador());
+                String idEvento = idEventoLiquidacion(idNegociacion, ref.cufe());
+                final EstadoFirma firmaFinal = estadoFactura;
 
-                outboxService.guardarEvento(idNegociacion, topicLiquidacionSolicitada, event);
+                // Fase 28d (A5): UNA transacción Mongo con la firma final (compare-and-set: "no VENCIDA") y el evento
+                // (id determinista por negociación y CUFE, C). Si el job de vencimiento ganó, no se escribe nada.
+                boolean firmada = new FirmaFinalLiquidacion(transaccionMongo, facturaPatchPort, outboxService)
+                        .firmarYSolicitar(ref, firmaFinal, idEvento, idNegociacion, topicLiquidacionSolicitada, event);
+                if (!firmada) {
+                    log.warning(String.format("[FIRMA-FACTURA-VENCIDA] negociación %s CUFE %s: la factura venció antes de "
+                            + "la firma final; no se solicita la liquidación.", idNegociacion, ref.cufe()));
+                    errores.add(FACTURA_VENCIDA + ": la factura " + factura.getNumeroFactura()
+                            + " venció antes de completar la firma; no se solicita la liquidación");
+                    factura.setEstadoFirma(EstadoFirma.RECHAZADA);
+                    factura.setEstadoNegociacion(EstadoNegociacion.RECHAZADA);
+                    marcarEmitido(pending, efectoLiquidacion);
+                    actualizarEstadoEndosoGrupal(negociacion, idNegociacion, factura.getNumeroFactura());
+                    return;
+                }
+                // Fase 28d (A4): seguimiento en MySQL; si la instancia cae antes, el reconciliador lo completa (la
+                // factura queda marcada con seguimientoLiquidacionPendiente en la misma transacción Mongo).
+                seguimientoLiquidacion.registrarSolicitud(idNegociacion, ref.cufe(), factura.getNumeroFactura(), idEvento);
+                facturaPatchPort.quitarSeguimientoLiquidacionPendiente(ref);
                 marcarEmitido(pending, efectoLiquidacion);
             }
+            factura.setEstadoFirma(estadoFactura);
+            factura.setEstadoNegociacion(estadoNegociacionFactura);
+            actualizarEstadoEndosoGrupal(negociacion, idNegociacion, factura.getNumeroFactura());
+            return;
         } else if (alguienAprobo) {
             estadoFactura = EstadoFirma.EN_APROBACION;
             estadoNegociacionFactura = EstadoNegociacion.EN_APROBACION;
@@ -352,7 +422,15 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
             estadoNegociacionFactura = EstadoNegociacion.PENDIENTE;
         }
 
-        facturaPatchPort.actualizarEstadosPorNoFactura(factura.getNumeroFactura(), estadoFactura, estadoNegociacionFactura);
+        // Fase 28d (A5): una aprobación parcial no revive una factura que el job ya venció.
+        if (!facturaPatchPort.actualizarEstadosSiNoVencida(ResolutorFactura.referencia(factura), estadoFactura,
+                estadoNegociacionFactura)) {
+            errores.add(FACTURA_VENCIDA + ": la factura " + factura.getNumeroFactura() + " está vencida");
+            factura.setEstadoFirma(EstadoFirma.RECHAZADA);
+            factura.setEstadoNegociacion(EstadoNegociacion.RECHAZADA);
+            actualizarEstadoEndosoGrupal(negociacion, idNegociacion, factura.getNumeroFactura());
+            return;
+        }
 
         // También se actualiza la copia embebida en la negociación: calcularEstadoNegociacion()
         // (llamado justo después, para cada factura de la solicitud) lee este mismo campo para
@@ -422,13 +500,15 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
 
         List<String> numerosFacturaEndoso = Optional.ofNullable(endoso.getNumerosFactura()).orElse(List.of());
 
-        List<Factura> facturas = numerosFacturaEndoso.stream()
-                .map(nf -> facturaPort.findByNumeroFactura(nf).orElse(null))
-                .filter(java.util.Objects::nonNull)
-                .toList();
-
         List<FacturaNegociada> facturasNegociadas = negociacion.getFacturas().stream()
                 .filter(fn -> numerosFacturaEndoso.contains(fn.getNumeroFactura()))
+                .toList();
+
+        // Fase 28d (C): las facturas del endoso, por el CUFE de la negociación (no por número).
+        ResolutorFactura resolutor = new ResolutorFactura(facturaPort);
+        List<Factura> facturas = facturasNegociadas.stream()
+                .map(resolutor::buscarDeLaNegociacion)
+                .flatMap(Optional::stream)
                 .toList();
 
         if (facturas.isEmpty() || facturasNegociadas.isEmpty()) {
@@ -489,6 +569,73 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
         return Set.of();
     }
 
+    /**
+     * Fase 28d (2.10): el rol real del actor en las facturas indicadas (o, si no se indica ninguna, en las de la
+     * negociación donde participa) debe ser de los que aprueban el tipo de operación.
+     *
+     * @param negociacion    negociación
+     * @param rutEmpresa     RUT de la empresa que aprueba
+     * @param numerosFactura facturas de la solicitud
+     * @param exigirParticipacion si ninguna factura de la solicitud está en la negociación: {@code true} lanza
+     *                            ROL_ACTOR_INDETERMINADO; {@code false} no comprueba nada (devuelve {@code null})
+     * @return el rol resuelto
+     * @throws RolNoPermitidoException si el rol no aprueba ese tipo de operación
+     * @throws ReglaDeNegocioException ROL_ACTOR_INDETERMINADO si el actor no participa en las facturas
+     */
+    RolActor exigirRolPermitido(Negociacion negociacion, String rutEmpresa, List<String> numerosFactura,
+                                boolean exigirParticipacion) {
+        String tipo = negociacion.getTipoOperacion().getTipo();
+        List<FacturaNegociada> facturas = Optional.ofNullable(negociacion.getFacturas()).orElse(List.of());
+        List<RolActor> roles = new ArrayList<>();
+        if (numerosFactura.isEmpty()) {
+            for (FacturaNegociada f : facturas) {
+                rolEn(rutEmpresa, f).ifPresent(roles::add);
+            }
+        } else {
+            for (FacturaNegociada f : facturas) {
+                if (numerosFactura.contains(f.getNumeroFactura())) {
+                    roles.add(resolverRolActor(rutEmpresa, f));
+                }
+            }
+        }
+        if (roles.isEmpty() && !exigirParticipacion && !numerosFactura.isEmpty()) {
+            return null;
+        }
+        if (roles.isEmpty()) {
+            throw new ReglaDeNegocioException("No se pudo determinar el rol del actor " + rutEmpresa
+                    + " en la negociación " + negociacion.getId(), "ROL_ACTOR_INDETERMINADO");
+        }
+        Set<RolActor> requeridos = obtenerActoresRequeridos(tipo);
+        for (RolActor rol : roles) {
+            if (!requeridos.contains(rol)) {
+                throw new RolNoPermitidoException(tipo, rol.name());
+            }
+        }
+        return roles.get(0);
+    }
+
+    private static boolean empresaYaAprobo(Negociacion negociacion, String rutEmpresa, List<String> numerosFactura) {
+        return Optional.ofNullable(negociacion.getFacturas()).orElse(List.of()).stream()
+                .filter(f -> numerosFactura.isEmpty() || numerosFactura.contains(f.getNumeroFactura()))
+                .flatMap(f -> Optional.ofNullable(f.getAprobaciones()).orElse(List.of()).stream())
+                .anyMatch(a -> rutEmpresa.equals(a.getRutActor()));
+    }
+
+    private static Optional<RolActor> rolEn(String rutActor, FacturaNegociada factura) {
+        if (rutActor.equals(factura.getRutPagador())) {
+            return Optional.of(RolActor.PAGADOR);
+        }
+        if (rutActor.equals(factura.getRutProveedor())) {
+            return Optional.of(RolActor.PROVEEDOR);
+        }
+        boolean esFondeador = Optional.ofNullable(factura.getFondeadores()).orElse(Collections.emptyList()).stream()
+                .anyMatch(f -> f.getRutFondeador().equals(rutActor));
+        if (esFondeador) {
+            return Optional.of(RolActor.FONDEADOR);
+        }
+        return Optional.empty();
+    }
+
     private RolActor resolverRolActor(String rutActor, FacturaNegociada factura) {
         if (rutActor.equals(factura.getRutPagador())) {
             return RolActor.PAGADOR;
@@ -512,60 +659,16 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
     }
 
     /**
-     * Revierte el cupo consumido (usuario, empresa y cada fondeador asignado) por una factura
-     * que fue rechazada durante el proceso de aprobación/endoso.
+     * Fase 28d (A2): devuelve exactamente lo que la creación de la negociación descontó para la factura rechazada (al
+     * operador y a la empresa que negociaron, por el monto descontado, incluido el cupo indirecto), una sola vez
+     * ({@link ReversionExactaService}). Antes devolvía el cupo al operador que rechazaba y a la empresa proveedora.
      *
-     * @param factura       factura negociada rechazada, con sus fondeadores asignados
-     * @param tipoOperacion FACTORING o CONFIRMING, para reversar el cupo del lado correcto
-     * @param rutEmpresa    RUT de la empresa cuyo cupo se revierte
-     * @param rutOperador   username del operador cuyo cupo individual se revierte
+     * @param idNegociacion negociación
+     * @param factura       factura negociada rechazada (con su CUFE)
+     * @param motivo        motivo del rechazo
      */
-    @Transactional
-    public void revertirCupos(FacturaNegociada factura, Operacion tipoOperacion, String rutEmpresa, String rutOperador) {
-
-        Factura facturaDb = facturaPort.findByNumeroFactura(factura.getNumeroFactura())
-                .orElseThrow(() -> new RecursoNoEncontradoException("Factura no encontrada para reversión"));
-
-        BigDecimal valorFactura = Optional.ofNullable(facturaDb.getValorNetoFactura())
-                .orElse(facturaDb.getValorFactura());
-
-        if (valorFactura == null) {
-            valorFactura = BigDecimal.ZERO;
-        }
-
-        Long userId = userPort.findByUsername(rutOperador)
-                .map(User::getIdeUser)
-                .orElseThrow(() -> new RecursoNoEncontradoException("Usuario no encontrado"));
-
-        cupoReversionService.revertirCupoUsuario(userId, valorFactura);
-
-        Long companyId = companyPort.findByNit(rutEmpresa)
-                .map(Company::getIdeCompany)
-                .orElseThrow(() -> new RecursoNoEncontradoException("Empresa no encontrada"));
-
-        cupoReversionService.revertirCupoEmpresa(companyId, valorFactura);
-
-        if (factura.getFondeadores() != null && !factura.getFondeadores().isEmpty()) {
-            for (FondeadorAsignacion fon : factura.getFondeadores()) {
-                Long funderId = companyPort.findByNit(fon.getRutFondeador())
-                        .map(Company::getIdeCompany)
-                        .orElseThrow(() -> new RecursoNoEncontradoException("Fondeador no encontrado: " + fon.getRutFondeador()));
-
-                if ("FACTORING".equalsIgnoreCase(tipoOperacion.getTipo())) {
-                    Long supplierId = companyPort.findByNit(facturaDb.getRutProveedor())
-                            .map(Company::getIdeCompany)
-                            .orElseThrow(() -> new RecursoNoEncontradoException("Proveedor no encontrado"));
-                    cupoReversionService.revertirCupoFondeadorFactoring(funderId, supplierId, valorFactura);
-                }
-
-                if ("CONFIRMING".equalsIgnoreCase(tipoOperacion.getTipo())) {
-                    Long payerId = companyPort.findByNit(facturaDb.getRutPagador())
-                            .map(Company::getIdeCompany)
-                            .orElseThrow(() -> new RecursoNoEncontradoException("Pagador no encontrado"));
-                    cupoReversionService.revertirCupoFondeadorConfirming(funderId, payerId, valorFactura);
-                }
-            }
-        }
+    public void revertirCupos(String idNegociacion, FacturaNegociada factura, String motivo) {
+        reversionExacta.revertir(TipoOperacionPendiente.RECHAZO, idNegociacion, factura.getCufe(), motivo);
     }
 
     /**
@@ -595,5 +698,66 @@ public class AprobacionEndosoDescuentoServiceImpl implements AprobacionEndosoDes
             estado = EstadoEndoso.RECHAZADO;
         }
         endosoPatchPort.registrarAprobacionActor(idNegociacion, factura.getNumeroFactura(), aprobacion, estado);
+    }
+
+    /**
+     * Fase 28d (C): id del evento {@code liquidacion.solicitada} en el outbox: uno por negociación y CUFE.
+     *
+     * @param idNegociacion negociación
+     * @param cufe          CUFE de la factura
+     * @return el id
+     */
+    static String idEventoLiquidacion(String idNegociacion, String cufe) {
+        return "liquidacion.solicitada|" + idNegociacion + "|" + cufe;
+    }
+
+    /** Mensaje para un operador desactivado (el mismo de ms-security-util). */
+    static final String MENSAJE_OPERADOR_DESACTIVADO = "Tu usuario fue desactivado. Contacta al administrador de tu empresa.";
+
+    /**
+     * Fase 28d (P-09): rechaza a un operador desactivado.
+     *
+     * @param rutOperador username del operador
+     */
+    void exigirOperadorActivo(String rutOperador) {
+        if (estaInactivo(rutOperador)) {
+            throw new com.negociadororq.application.exception.AccionNoPermitidaException(MENSAJE_OPERADOR_DESACTIVADO,
+                    "OPERADOR_DESACTIVADO");
+        }
+    }
+
+    /**
+     * Fase 28d (P-09, prompt 2.5): si otro operador de la empresa tenía la firma pedida y está desactivado, la firma la
+     * completa este operador (a su nombre) y queda la traza del reemplazo.
+     */
+    private String reemplazaAInactivos(AprobacionRequestDto request) {
+        java.util.List<String> otros = pendingOtpPort.operadoresConFirmaPendiente(request.getIdNegociacion(),
+                request.getRutEmpresa(), request.getRutOperador());
+        if (otros == null) {
+            return null;
+        }
+        java.util.List<String> inactivos = otros.stream().filter(this::estaInactivo).sorted().toList();
+        if (inactivos.isEmpty()) {
+            return null;
+        }
+        log.info(String.format("[FIRMA-REEMPLAZA-INACTIVO] negociación %s: %s firma en lugar de %s (desactivado)",
+                request.getIdNegociacion(), request.getRutOperador(), String.join(",", inactivos)));
+        return String.join(",", inactivos);
+    }
+
+    @Override
+    public long contarEsperandoFirma(String rutEmpresa) {
+        return companyPort.findByNit(rutEmpresa)
+                .map(c -> pendingOtpPort.contarEsperandoFirmaDe(rutEmpresa, userPort.usernamesInactivos(c.getIdeCompany())))
+                .orElse(0L);
+    }
+
+    /** Fase 28d (P-09): el usuario existe y está desactivado (statesusers 2). */
+    private boolean estaInactivo(String username) {
+        if (username == null) {
+            return false;
+        }
+        java.util.Optional<User> usuario = userPort.findByUsername(username);
+        return usuario != null && usuario.map(User::esInactivo).orElse(false);
     }
 }

@@ -68,10 +68,10 @@ class ConfirmingFirmaPdfRealSpec extends Specification {
     FirmaEndosoServiceImpl firma = new FirmaEndosoServiceImpl(endosoPort, new PdfFirmaServiceImpl(), clock,
             Mock(AuditoriaNegociacionService))
 
-    Factura factura = new Factura(numeroFactura: FAC, rutPagador: PAG, nombrePagador: "Pagador Uno", rutProveedor: PROV,
+    Factura factura = new Factura(numeroFactura: FAC, cufe: "CUFE-" + FAC, rutPagador: PAG, nombrePagador: "Pagador Uno", rutProveedor: PROV,
             nombreProveedor: "Proveedor Uno", valorFactura: 1000000G)
     FacturaNegociada facturaNeg = FacturaNegociada.builder()
-            .numeroFactura(FAC).rutPagador(PAG).rutProveedor(PROV)
+            .numeroFactura(FAC).cufe("CUFE-" + FAC).rutPagador(PAG).rutProveedor(PROV)
             .fondeadores([FondeadorAsignacion.builder().rutFondeador(FOND).nombreFondeador("Fondo Uno").build()])
             .aprobaciones([]).estadoFirma(EstadoFirma.EN_REVISION).build()
     Negociacion negociacion = Negociacion.builder().id(NEG).tipoOperacion(new Operacion("CONFIRMING", "NORMAL"))
@@ -81,14 +81,15 @@ class ConfirmingFirmaPdfRealSpec extends Specification {
         findById(NEG) >> Optional.of(negociacion)
         save(_) >> { Negociacion n -> n }
     }
-    FacturaOutputPort facturaPort = Stub() { findByNumeroFactura(FAC) >> Optional.of(factura) }
+    FacturaOutputPort facturaPort = Stub() { findByCufe("CUFE-" + FAC) >> Optional.of(factura) }
 
     AprobacionEndosoDescuentoServiceImpl service = new AprobacionEndosoDescuentoServiceImpl(
-            negociacionPort, Mock(FacturaPatchOutputPort), Mock(EndosoPatchOutputPort), Mock(OutboxService),
-            Mock(CupoReversionService), Mock(CompanyOutputPort), Mock(FondeadorQuotaOutputPort), facturaPort,
+            negociacionPort, Stub(FacturaPatchOutputPort) { marcarFirmaFinalConSolicitud(*_) >> true; actualizarEstadosSiNoVencida(*_) >> true }, Stub(EndosoPatchOutputPort) { reclamarFirmaEmpresa(*_) >> true },
+            Mock(OutboxService),
+            Mock(ReversionExactaService), Mock(CompanyOutputPort), Mock(FondeadorQuotaOutputPort), facturaPort,
             userPort, Mock(PendingOtpOutputPort), firma, Mock(NotificacionService), endosoPort,
             documento, clock,
-            "topic-otp-request", "topic-otp-validate", "topic-liquidacion", Mock(AuditoriaNegociacionService))
+            "topic-otp-request", "topic-liquidacion", Mock(AuditoriaNegociacionService), Mock(SeguimientoLiquidacionService), TransaccionMongoDirecta.INSTANCIA)
 
     PendingOtp pending(String rut, String rol, String otp, String otpId, String ip, String operador) {
         def req = new AprobacionRequest(NEG, operador, rut, rol, [new AprobacionFacturaRequest(FAC, true, null)], "ok " + rol)
@@ -201,5 +202,20 @@ class ConfirmingFirmaPdfRealSpec extends Specification {
         bloques(endoso.documentoPdf).size() == 1
         bloques(endoso.documentoPdf)[0].contains("Actor: PROVEEDOR")
         fueraDePagina(endoso.documentoPdf) == 0
+    }
+
+    def "Fase 28d (2.10): en Confirming el Pagador no llega a firmar: el PDF real no recibe su bloque"() {
+        given:
+        documentoConFirmaDelFondeador()
+        def antes = endoso.documentoPdf
+
+        when:
+        service.aprobarInterno(pending(PAG, "PAGADOR", "333333", "90", "10.0.0.9", "op-pag"))
+
+        then:
+        thrown(com.negociadororq.application.exception.RolNoPermitidoException)
+        endoso.documentoPdf == antes
+        bloques(endoso.documentoPdf).size() == 1
+        !bloques(endoso.documentoPdf).any { it.contains("Actor: PAGADOR") }
     }
 }

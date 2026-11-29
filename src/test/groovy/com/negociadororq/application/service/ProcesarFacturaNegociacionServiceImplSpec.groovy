@@ -50,16 +50,23 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         now() >> LocalDateTime.now()
     }
 
+    /** Fase 28d (A2): registro exacto de lo descontado; por defecto el alta entra. */
+    com.negociadororq.application.port.output.OperacionPendienteOutputPort operacionPendientePort = Stub() {
+        registrar(*_) >> true
+    }
+
     ProcesarFacturaNegociacionServiceImpl service = new ProcesarFacturaNegociacionServiceImpl(
             facturaPort, cupoConsumidorService, userPort, companyPort,
             empresaQuotaPort, fondeadorQuotaPort, facturaPatchPort, validacionFacturaService,
-            payerFundingVisibilityPort, indirectFunderOfferPort, indirectFunderOfferSupplierQuotaPort, clock
+            payerFundingVisibilityPort, indirectFunderOfferPort, indirectFunderOfferSupplierQuotaPort, clock,
+            operacionPendientePort, Mock(AuditoriaNegociacionService)
     )
 
     def buildFactura(String numero, String rutProv, String rutPag) {
         def f = new Factura()
         f.id = "id-" + numero
         f.numeroFactura = numero
+        f.cufe = "CUFE-" + numero
         f.rutProveedor = rutProv
         f.rutPagador = rutPag
         f.estadoNegociacion = "SIN_NEGOCIAR"
@@ -83,15 +90,25 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def buildReqFact(String numero) {
         FacturaNegociada.builder()
                 .numeroFactura(numero)
+                .cufe("CUFE-" + numero)
                 .build()
+    }
+
+    /** Fase 28d (modelo de cupos): la sentencia condicionada del cupo de la empresa alcanza, salvo que la prueba lo cambie. */
+    Boolean empresaAlcanza = true
+
+    def setup() {
+        // Fase 28d (A5b): la factura estaba SIN_NEGOCIAR (el compare-and-set de la creación gana)
+        facturaPatchPort.marcarComoNegociada(*_) >> true
+        empresaQuotaPort.descontar(_, _) >> { empresaAlcanza }
     }
 
     def setupMocksFactoring(String numero, String rutProv, BigDecimal valor = new BigDecimal("5000.00")) {
         def factura = buildFactura(numero, rutProv, "PAG-001")
         factura.valorFactura = valor
 
-        facturaPort.findByNumeroFactura(numero) >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida(numero, null) >>
+        facturaPort.findByCufe("CUFE-" + numero) >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == numero }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -128,33 +145,49 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def reqFact = buildReqFact("FECI001")
 
         when:
-        def resultado = service.procesarFactura(request, reqFact)
+        def resultado = service.procesarFactura(request, reqFact, "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         resultado.numeroFactura == "FECI001"
         resultado.rutProveedor == "PROV-001"
         resultado.rutPagador == "PAG-001"
         1 * cupoConsumidorService.descontarCupo(1L, _)
-        1 * empresaQuotaPort.saveAndFlush(_)
-        1 * facturaPatchPort.marcarComoNegociada(_, EstadoFirma.SIN_CESION, _)
+        1 * empresaQuotaPort.descontar(10L, new BigDecimal("5000.00")) >> true
+        0 * empresaQuotaPort.saveAndFlush(_)
+        1 * facturaPatchPort.marcarComoNegociada(_, EstadoFirma.SIN_CESION, _) >> true
     }
 
     // ─── conflictos de concurrencia (optimistic locking, @Version) ────────────
 
-    def "procesarFactura lanza ConflictoException si otra negociacion concurrente ya modifico el cupo de la empresa"() {
-        given: "El cupo de la empresa cambió entre el read y el saveAndFlush (perdió la carrera contra otra negociación)"
+    def "Fase 28d (modelo de cupos): si una concurrente gastó el cupo de la empresa, la sentencia condicionada no descuenta: SIN_CUPO_EMPRESA y no se descuenta nada más"() {
+        given: "la lectura previa alcanza, pero la sentencia condicionada no (otra negociación consumió el cupo)"
         setupMocksFactoring("FECI040", "PROV-001")
-        empresaQuotaPort.saveAndFlush(_) >> { throw new OptimisticLockConflictException("conflicto de prueba", null) }
+        empresaAlcanza = false
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
-        when: "Se procesa"
-        service.procesarFactura(request, buildReqFact("FECI040"))
+        when:
+        service.procesarFactura(request, buildReqFact("FECI040"), "neg-1")
 
-        then: "Se traduce a una excepción de negocio distinguible de 'sin cupo' — el frontend puede ofrecer reintentar"
-        def ex = thrown(ConflictoException)
-        ex.codigo == "CUPO_EMPRESA_CONCURRENCIA"
+        then: "el código distingue la causa; la excepción deshace también el descuento del operador (misma transacción)"
+        def ex = thrown(com.negociadororq.application.exception.ReglaDeNegocioException)
+        ex.codigo == "SIN_CUPO_EMPRESA"
         0 * fondeadorQuotaPort.saveAndFlush(_)
-        0 * facturaPatchPort.marcarComoNegociada(_, _, _)
+        0 * empresaQuotaPort.saveAndFlush(_)
+    }
+
+    def "Fase 28d (modelo de cupos): sin cupo del operador en la lectura previa: SIN_CUPO_OPERADOR, sin descontar"() {
+        given:
+        setupMocksFactoring("FECI042", "PROV-001", new BigDecimal("20000.00"))
+        def request = buildRequest("FACTORING", "PROV-001", "OP-001")
+
+        when:
+        service.procesarFactura(request, buildReqFact("FECI042"), "neg-1")
+
+        then:
+        def ex = thrown(com.negociadororq.application.exception.ReglaDeNegocioException)
+        ex.codigo == "SIN_CUPO_OPERADOR"
+        0 * cupoConsumidorService.descontarCupo(_, _)
+        0 * empresaQuotaPort.descontar(_, _)
     }
 
     def "procesarFactura lanza ConflictoException si otra negociacion concurrente ya modifico el cupo del fondeador"() {
@@ -164,7 +197,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when: "Se procesa"
-        service.procesarFactura(request, buildReqFact("FECI041"))
+        service.procesarFactura(request, buildReqFact("FECI041"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then: "Se traduce a una excepción de negocio distinguible de 'sin cupo', mencionando al fondeador afectado"
         def ex = thrown(ConflictoException)
@@ -180,8 +213,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def factura = buildFactura("FECI002", "PROV-001", "PAG-001")
         factura.estadoNegociacion = "SIN_NEGOCIAR"
 
-        facturaPort.findByNumeroFactura("FECI002") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI002", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI002") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI002" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -207,10 +240,10 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def reqFact = buildReqFact("FECI002")
 
         when:
-        def resultado = service.procesarFactura(request, reqFact)
+        def resultado = service.procesarFactura(request, reqFact, "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
-        1 * facturaPatchPort.marcarComoNegociada(_, EstadoFirma.SIN_DESCUENTO, _)
+        1 * facturaPatchPort.marcarComoNegociada(_, EstadoFirma.SIN_DESCUENTO, _) >> true
     }
 
     // ─── validacion falla ─────────────────────────────────────────────────────
@@ -218,8 +251,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "procesarFactura lanza RuntimeException cuando factura vencida"() {
         given:
         def factura = buildFactura("FECI003", "PROV-001", "PAG-001")
-        facturaPort.findByNumeroFactura("FECI003") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI003", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI003") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI003" }, null) >>
                 ValidacionFacturaResponseDto.builder()
                         .valida(false)
                         .mensaje("Factura no negociable")
@@ -228,7 +261,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI003"))
+        service.procesarFactura(request, buildReqFact("FECI003"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -237,23 +270,26 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
 
     // ─── estado incorrecto ────────────────────────────────────────────────────
 
-    def "procesarFactura lanza RuntimeException cuando estado no es SIN_NEGOCIAR"() {
+    def "procesarFactura lanza RuntimeException cuando estado no es SIN_NEGOCIAR (#estado)"() {
         given:
         def factura = buildFactura("FECI004", "PROV-001", "PAG-001")
-        factura.estadoNegociacion = "NEGOCIADA"
+        factura.estadoNegociacion = estado
 
-        facturaPort.findByNumeroFactura("FECI004") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI004", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI004") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI004" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
 
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI004"))
+        service.procesarFactura(request, buildReqFact("FECI004"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
         ex.message.contains("no negociable")
+
+        where: "Fase 28d (A3): la factura vencida (también la del endoso rechazado por vigencia) o rechazada no se negocia"
+        estado << ["NEGOCIADA", "VENCIDA", "RECHAZADA"]
     }
 
     // ─── permiso incorrecto FACTORING ─────────────────────────────────────────
@@ -261,14 +297,14 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "procesarFactura FACTORING lanza RuntimeException si empresa no es proveedor"() {
         given:
         def factura = buildFactura("FECI005", "OTRO-PROV", "PAG-001")
-        facturaPort.findByNumeroFactura("FECI005") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI005", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI005") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI005" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
 
         def request = buildRequest("FACTORING", "PROV-INCORRECTO", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI005"))
+        service.procesarFactura(request, buildReqFact("FECI005"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -280,14 +316,14 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "procesarFactura CONFIRMING lanza RuntimeException si empresa no es pagador"() {
         given:
         def factura = buildFactura("FECI006", "PROV-001", "OTRO-PAG")
-        facturaPort.findByNumeroFactura("FECI006") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI006", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI006") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI006" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
 
         def request = buildRequest("CONFIRMING", "PAG-INCORRECTO", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI006"))
+        service.procesarFactura(request, buildReqFact("FECI006"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -299,8 +335,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "procesarFactura lanza RuntimeException cuando cupo operador insuficiente"() {
         given:
         def factura = buildFactura("FECI007", "PROV-001", "PAG-001")
-        facturaPort.findByNumeroFactura("FECI007") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI007", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI007") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI007" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("1.00") // insuficiente
@@ -308,7 +344,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI007"))
+        service.procesarFactura(request, buildReqFact("FECI007"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -318,15 +354,15 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "procesarFactura con un operador inexistente lanza una excepción del dominio con el mismo texto (llega al cliente)"() {
         given:
         def factura = buildFactura("FECI008", "PROV-001", "PAG-001")
-        facturaPort.findByNumeroFactura("FECI008") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI008", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI008") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI008" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-NO-EXISTE") >> Optional.empty()
 
         def request = buildRequest("FACTORING", "PROV-001", "OP-NO-EXISTE")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI008"))
+        service.procesarFactura(request, buildReqFact("FECI008"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(com.negociadororq.application.exception.RecursoNoEncontradoException)
@@ -338,8 +374,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "procesarFactura lanza RuntimeException cuando empresa sin cupo"() {
         given:
         def factura = buildFactura("FECI008", "PROV-001", "PAG-001")
-        facturaPort.findByNumeroFactura("FECI008") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI008", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI008") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI008" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -351,7 +387,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI008"))
+        service.procesarFactura(request, buildReqFact("FECI008"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -363,8 +399,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "obtenerFondeadores usa fondeadores de reqFact si los tiene"() {
         given:
         def factura = buildFactura("FECI009", "PROV-001", "PAG-001")
-        facturaPort.findByNumeroFactura("FECI009") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI009", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI009") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI009" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -391,11 +427,12 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         // fondeadoresGlobales tiene FOND-001, pero reqFact tiene FOND-LOCAL
         def reqFact = FacturaNegociada.builder()
                 .numeroFactura("FECI009")
+                .cufe("CUFE-FECI009")
                 .fondeadores([FondeadorAsignacion.builder().rutFondeador("FOND-LOCAL").build()])
                 .build()
 
         when:
-        def resultado = service.procesarFactura(request, reqFact)
+        def resultado = service.procesarFactura(request, reqFact, "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         resultado.fondeadores[0].rutFondeador == "FOND-LOCAL"
@@ -406,8 +443,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "procesarFactura FACTORING lanza RuntimeException si fondeador sin cupo"() {
         given:
         def factura = buildFactura("FECI010", "PROV-001", "PAG-001")
-        facturaPort.findByNumeroFactura("FECI010") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI010", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI010") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI010" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -430,7 +467,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI010"))
+        service.procesarFactura(request, buildReqFact("FECI010"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -442,8 +479,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "procesarFactura lanza excepcion si el fondeador desactivo la asignacion (no aparece via findByFunderIdAndSupplierIdActivo)"() {
         given:
         def factura = buildFactura("FECI014", "PROV-001", "PAG-001")
-        facturaPort.findByNumeroFactura("FECI014") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI014", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI014") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI014" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -461,7 +498,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI014"))
+        service.procesarFactura(request, buildReqFact("FECI014"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -473,8 +510,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "procesarFactura lanza RuntimeException si la asignacion de fondeo no esta APROBADA"() {
         given:
         def factura = buildFactura("FECI013", "PROV-001", "PAG-001")
-        facturaPort.findByNumeroFactura("FECI013") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI013", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI013") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI013" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -497,7 +534,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI013"))
+        service.procesarFactura(request, buildReqFact("FECI013"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -507,8 +544,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "procesarFactura lanza RuntimeException si la asignacion aun no fue confirmada por el fondeador"() {
         given:
         def factura = buildFactura("FECI014", "PROV-001", "PAG-001")
-        facturaPort.findByNumeroFactura("FECI014") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI014", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI014") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI014" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -531,7 +568,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI014"))
+        service.procesarFactura(request, buildReqFact("FECI014"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -547,8 +584,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def factura = buildFactura("FECI011", "PROV-001", "PAG-001")
         factura.actores = [actorExistente, actorFondViejo]
 
-        facturaPort.findByNumeroFactura("FECI011") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI011", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI011") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI011" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -573,14 +610,14 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI011"))
+        service.procesarFactura(request, buildReqFact("FECI011"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         1 * facturaPatchPort.marcarComoNegociada(_, _, { actores ->
             actores.any { it.rolEmpresaFactura == "PROVEEDOR" } &&
             actores.any { it.rolEmpresaFactura == "FONDEADOR" && it.rutEmpresa == "FOND-001" } &&
             !actores.any { it.rutEmpresa == "FOND-VIEJO" }
-        })
+        }) >> true
     }
 
     // ─── normalizarNit ────────────────────────────────────────────────────────
@@ -588,8 +625,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "normalizarNit en comparacion factoring con puntos y guiones"() {
         given:
         def factura = buildFactura("FECI012", "900.341.104-5", "PAG-001")
-        facturaPort.findByNumeroFactura("FECI012") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI012", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI012") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI012" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -617,7 +654,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "900.341.104-5", "OP-001")
 
         when:
-        def resultado = service.procesarFactura(request, buildReqFact("FECI012"))
+        def resultado = service.procesarFactura(request, buildReqFact("FECI012"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         resultado != null
@@ -629,8 +666,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def factura = buildFactura(numero, "PROV-001", "PAG-001")
         factura.valorFactura = valor
 
-        facturaPort.findByNumeroFactura(numero) >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida(numero, null) >>
+        facturaPort.findByCufe("CUFE-" + numero) >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == numero }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -656,7 +693,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI020"))
+        service.procesarFactura(request, buildReqFact("FECI020"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -673,7 +710,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI021"))
+        service.procesarFactura(request, buildReqFact("FECI021"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -695,11 +732,135 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI022"))
+        service.procesarFactura(request, buildReqFact("FECI022"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
-        def ex = thrown(RuntimeException)
-        ex.message.contains("Fondeador sin cupo factoring")
+        def ex = thrown(com.negociadororq.application.exception.CupoIndirectoInsuficienteException)
+        ex.codigo == "SIN_CUPO_INDIRECTO"
+        ex.detalle.disponible == new BigDecimal("1000.00")
+        ex.detalle.faltante == new BigDecimal("4000.00")
+    }
+
+    // ─── Fase 28d (decisión de John): validación acumulada y datos del rechazo SIN_CUPO_INDIRECTO ──────────
+
+    /** Cupo indirecto en memoria: la fila de consumo del proveedor 10 contra la oferta 77, con descuento condicionado. */
+    def cupoIndirectoEnMemoria(BigDecimal inicial) {
+        def estado = [actual: inicial]
+        payerFundingVisibilityPort.estaHabilitado(30L) >> true
+        indirectFunderOfferPort.findActivaAprobada(20L, 30L) >> Optional.of(IndirectFunderOffer.builder().id(77L)
+                .funderId(20L).payerId(30L).payerRate(new BigDecimal("2.5")).supplierQuotaTemplate(inicial).build())
+        indirectFunderOfferSupplierQuotaPort.find(77L, 10L) >> {
+            Optional.of(IndirectFunderOfferSupplierQuota.builder().id(1L).offerId(77L).supplierId(10L)
+                    .currentQuota(estado.actual).build())
+        }
+        indirectFunderOfferSupplierQuotaPort.descontarCupo(77L, 10L, _) >> { Long o, Long s, BigDecimal v ->
+            if (estado.actual.compareTo(v) < 0) {
+                return 0
+            }
+            estado.actual = estado.actual.subtract(v)
+            return 1
+        }
+        companyPort.findByNit("PAG-001") >> Optional.of(Company.builder().ideCompany(30L).nameCompany("Pagadora Uno").build())
+        companyPort.findByNit("FOND-001") >> Optional.of(Company.builder().ideCompany(20L).nameCompany("Fondo Dos").build())
+        return estado
+    }
+
+    def "Fase 28d: 3 facturas de 4.000 sobre 10.000 del mismo trío: entran las 2 primeras en el orden de la petición y la 3.ª se rechaza con disponible, requerido, faltante, suma e inicial"() {
+        given:
+        def estado = cupoIndirectoEnMemoria(new BigDecimal("10000.00"))
+        // la empresa y el operador tienen cupo de sobra: solo decide el cupo indirecto
+        empresaQuotaPort.findByCompanyId(10L) >> { Optional.of(EmpresaQuota.builder().currentQuota(new BigDecimal("90000.00")).build()) }
+        def facturas = ["FECI050", "FECI051", "FECI052"].collect { setupMocksIndirecto(it, new BigDecimal("4000.00")) }
+        def request = buildRequest("FACTORING", "PROV-001", "OP-001")
+        request.facturas = facturas.collect { buildReqFact(it.numeroFactura) }
+
+        when:
+        def contexto = service.prepararCupoIndirecto(request, facturas)
+        def primera = service.procesarFactura(request, request.facturas[0], "neg-1", contexto)
+        def segunda = service.procesarFactura(request, request.facturas[1], "neg-1", contexto)
+        service.procesarFactura(request, request.facturas[2], "neg-1", contexto)
+
+        then:
+        def ex = thrown(com.negociadororq.application.exception.ReglaDeNegocioException)
+        ex instanceof com.negociadororq.application.exception.CupoIndirectoInsuficienteException
+        primera.numeroFactura == "FECI050"
+        segunda.numeroFactura == "FECI051"
+        estado.actual == new BigDecimal("2000.00")
+        with(ex.detalle) {
+            disponible == new BigDecimal("2000.00")
+            requerido == new BigDecimal("4000.00")
+            faltante == new BigDecimal("2000.00")
+            sumaPeticion == new BigDecimal("12000.00")
+            disponibleInicial == new BigDecimal("10000.00")
+            pagador == "Pagadora Uno"
+            fondeador == "Fondo Dos"
+            rutPagador == "PAG-001"
+            rutFondeador == "FOND-001"
+        }
+        ex.message == "La factura FECI052 por \$4.000,00 no se incluyó: el cupo de factoring que Fondo Dos ofrece a los " +
+                "proveedores de Pagadora Uno tiene \$2.000,00 disponibles para ti; faltan \$2.000,00. Puedes pedirle a " +
+                "Fondo Dos que recargue o amplíe tu cupo. Las facturas de esta " +
+                "petición con ese cupo suman \$12.000,00 y al empezar había \$10.000,00 disponibles; entran en el orden " +
+                "de la petición."
+    }
+
+    def "Fase 28d: el mensaje lleva los montos exactos al centavo (5.000,55 sobre 1.000,10: faltan 4.000,45)"() {
+        given:
+        cupoIndirectoEnMemoria(new BigDecimal("1000.10"))
+        def factura = setupMocksIndirecto("FECI053", new BigDecimal("5000.55"))
+        def request = buildRequest("FACTORING", "PROV-001", "OP-001")
+        request.facturas = [buildReqFact("FECI053")]
+
+        when:
+        service.procesarFactura(request, request.facturas[0], "neg-1", service.prepararCupoIndirecto(request, [factura]))
+
+        then:
+        def ex = thrown(com.negociadororq.application.exception.CupoIndirectoInsuficienteException)
+        ex.detalle.faltante.toPlainString() == "4000.45"
+        ex.detalle.sumaPeticion.toPlainString() == "5000.55"
+        ex.message == "La factura FECI053 por \$5.000,55 no se incluyó: el cupo de factoring que Fondo Dos ofrece a los " +
+                "proveedores de Pagadora Uno tiene \$1.000,10 disponibles para ti; faltan \$4.000,45. Puedes pedirle a " +
+                "Fondo Dos que recargue o amplíe tu cupo."
+        0 * cupoConsumidorService.descontarCupo(_, _)
+    }
+
+    def "Fase 28d: la sentencia atómica sigue siendo la barrera final: si una concurrente consumió el cupo entre la validación y el descuento, el rechazo trae lo que queda en ese momento"() {
+        given:
+        setupMocksIndirecto("FECI054", new BigDecimal("4000.00"))
+        def lecturas = 0
+        payerFundingVisibilityPort.estaHabilitado(30L) >> true
+        indirectFunderOfferPort.findActivaAprobada(20L, 30L) >> Optional.of(IndirectFunderOffer.builder().id(77L)
+                .funderId(20L).payerId(30L).payerRate(new BigDecimal("2.5"))
+                .supplierQuotaTemplate(new BigDecimal("10000.00")).build())
+        // 1.ª lectura (validación): 5.000; después una concurrente consumió y quedan 1.500,25.
+        indirectFunderOfferSupplierQuotaPort.find(77L, 10L) >> {
+            lecturas++
+            Optional.of(IndirectFunderOfferSupplierQuota.builder().id(1L).offerId(77L).supplierId(10L)
+                    .currentQuota(lecturas == 1 ? new BigDecimal("5000.00") : new BigDecimal("1500.25")).build())
+        }
+        indirectFunderOfferSupplierQuotaPort.descontarCupo(77L, 10L, _) >> 0
+        def request = buildRequest("FACTORING", "PROV-001", "OP-001")
+
+        when:
+        service.procesarFactura(request, buildReqFact("FECI054"), "neg-1")
+
+        then:
+        def ex = thrown(com.negociadororq.application.exception.CupoIndirectoInsuficienteException)
+        ex.detalle.disponible == new BigDecimal("1500.25")
+        ex.detalle.faltante == new BigDecimal("2499.75")
+        ex.detalle.sumaPeticion == null
+    }
+
+    def "Fase 28d: prepararCupoIndirecto solo suma las facturas que van por cupo indirecto (CONFIRMING o con asignación directa: vacío)"() {
+        given:
+        def factura = setupMocksFactoring("FECI055", "PROV-001")
+        def request = buildRequest("FACTORING", "PROV-001", "OP-001")
+        request.facturas = [buildReqFact("FECI055")]
+
+        expect:
+        !service.prepararCupoIndirecto(request, [factura]).de("20|30|10").isPresent()
+        !service.prepararCupoIndirecto(buildRequest("CONFIRMING", "PAG-001", "OP-001").tap { facturas = [buildReqFact("x")] },
+                [factura]).de("20|30|10").isPresent()
     }
 
     def "procesarFactura FACTORING indirecto exitoso (primera negociacion) crea la fila de consumo con el cupo integro y descuenta atomicamente"() {
@@ -716,7 +877,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        def resultado = service.procesarFactura(request, buildReqFact("FECI023"))
+        def resultado = service.procesarFactura(request, buildReqFact("FECI023"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         resultado.numeroFactura == "FECI023"
@@ -724,7 +885,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         2 * indirectFunderOfferSupplierQuotaPort.descontarCupo(77L, 10L, new BigDecimal("5000.00")) >>> [0, 1]
         1 * indirectFunderOfferSupplierQuotaPort.crear(77L, 10L, new BigDecimal("2.5"), new BigDecimal("10000.00"))
         0 * indirectFunderOfferSupplierQuotaPort.save(_)
-        1 * facturaPatchPort.marcarComoNegociada(_, EstadoFirma.SIN_CESION, _)
+        1 * facturaPatchPort.marcarComoNegociada(_, EstadoFirma.SIN_CESION, _) >> true
     }
 
     def "procesarFactura FACTORING indirecto exitoso (segunda negociacion) descuenta sobre la fila existente sin recrearla"() {
@@ -742,7 +903,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI024"))
+        service.procesarFactura(request, buildReqFact("FECI024"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         1 * indirectFunderOfferSupplierQuotaPort.descontarCupo(77L, 10L, new BigDecimal("2000.00")) >> 1
@@ -762,7 +923,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        def resultado = service.procesarFactura(request, buildReqFact("FECI023B"))
+        def resultado = service.procesarFactura(request, buildReqFact("FECI023B"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         resultado.numeroFactura == "FECI023B"
@@ -786,7 +947,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI023C"))
+        service.procesarFactura(request, buildReqFact("FECI023C"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         1 * indirectFunderOfferSupplierQuotaPort.crear(77L, 10L, _, _)
@@ -799,8 +960,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
     def "procesarFactura CONFIRMING no consulta el fallback indirecto (fuera de alcance para Confirming)"() {
         given:
         def factura = buildFactura("FECI025", "PROV-001", "PAG-001")
-        facturaPort.findByNumeroFactura("FECI025") >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida("FECI025", null) >>
+        facturaPort.findByCufe("CUFE-" + "FECI025") >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == "FECI025" }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -822,7 +983,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("CONFIRMING", "PAG-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI025"))
+        service.procesarFactura(request, buildReqFact("FECI025"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         0 * payerFundingVisibilityPort.estaHabilitado(_)
@@ -836,8 +997,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def factura = buildFactura(numero, "PROV-001", "PAG-001")
         factura.fechavencimientoFactura = fechaVencimiento
 
-        facturaPort.findByNumeroFactura(numero) >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida(numero, null) >>
+        facturaPort.findByCufe("CUFE-" + numero) >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == numero }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -870,7 +1031,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI030"))
+        service.procesarFactura(request, buildReqFact("FECI030"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -884,7 +1045,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        def resultado = service.procesarFactura(request, buildReqFact("FECI031"))
+        def resultado = service.procesarFactura(request, buildReqFact("FECI031"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         resultado.numeroFactura == "FECI031"
@@ -897,7 +1058,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("FACTORING", "PROV-001", "OP-001")
 
         when:
-        def resultado = service.procesarFactura(request, buildReqFact("FECI032"))
+        def resultado = service.procesarFactura(request, buildReqFact("FECI032"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         resultado.numeroFactura == "FECI032"
@@ -913,8 +1074,8 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def factura = buildFactura(numero, "PROV-001", "PAG-001")
         factura.fechavencimientoFactura = fechaVencimiento
 
-        facturaPort.findByNumeroFactura(numero) >> Optional.of(factura)
-        validacionFacturaService.validarFacturaVencida(numero, null) >>
+        facturaPort.findByCufe("CUFE-" + numero) >> Optional.of(factura)
+        validacionFacturaService.validarFacturaVencida({ it instanceof Factura && it.numeroFactura == numero }, null) >>
                 ValidacionFacturaResponseDto.builder().valida(true).build()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         cupoConsumidorService.obtenerCupoDisponible(1L) >> new BigDecimal("10000.00")
@@ -947,7 +1108,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("CONFIRMING", "PAG-001", "OP-001")
 
         when:
-        service.procesarFactura(request, buildReqFact("FECI033"))
+        service.procesarFactura(request, buildReqFact("FECI033"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         def ex = thrown(RuntimeException)
@@ -961,7 +1122,7 @@ class ProcesarFacturaNegociacionServiceImplSpec extends Specification {
         def request = buildRequest("CONFIRMING", "PAG-001", "OP-001")
 
         when:
-        def resultado = service.procesarFactura(request, buildReqFact("FECI034"))
+        def resultado = service.procesarFactura(request, buildReqFact("FECI034"), "neg-1").tap { service.marcarComoNegociada(request, it) }
 
         then:
         resultado.numeroFactura == "FECI034"

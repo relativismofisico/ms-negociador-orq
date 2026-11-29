@@ -34,8 +34,8 @@ public class NegociacionAdapter implements NegociacionOutputPort {
     }
 
     @Override
-    public Optional<Negociacion> findByNumeroFactura(String numeroFactura) {
-        return repository.findByNumeroFactura(numeroFactura).map(this::toDomain);
+    public String nuevoId() {
+        return new org.bson.types.ObjectId().toHexString();
     }
 
     private Negociacion toDomain(NegociacionDocument doc) {
@@ -104,6 +104,7 @@ public class NegociacionAdapter implements NegociacionOutputPort {
                 .estadoFirma(embedded.getEstadoFirma())
                 .rutPagador(embedded.getRutPagador())
                 .rutProveedor(embedded.getRutProveedor())
+                .cufe(embedded.getCufe())
                 .fondeadores(embedded.getFondeadores())
                 .aprobaciones(embedded.getAprobaciones())
                 .estadoEndoso(embedded.getEstadoEndoso())
@@ -121,6 +122,7 @@ public class NegociacionAdapter implements NegociacionOutputPort {
                 .estadoFirma(factura.getEstadoFirma())
                 .rutPagador(factura.getRutPagador())
                 .rutProveedor(factura.getRutProveedor())
+                .cufe(factura.getCufe())
                 .fondeadores(factura.getFondeadores())
                 .aprobaciones(factura.getAprobaciones())
                 .estadoEndoso(factura.getEstadoEndoso())

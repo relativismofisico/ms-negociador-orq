@@ -8,7 +8,6 @@ import com.negociadororq.application.exception.ReglaDeNegocioException;
 import com.negociadororq.application.port.output.EmpresaQuotaOutputPort;
 import com.negociadororq.application.port.output.FondeadorQuotaOutputPort;
 import com.negociadororq.application.port.output.UserQuotaOutputPort;
-import com.negociadororq.domain.model.EmpresaQuota;
 import com.negociadororq.domain.model.FondeadorQuota;
 import com.negociadororq.domain.model.UserQuota;
 import lombok.RequiredArgsConstructor;
@@ -23,6 +22,10 @@ import org.springframework.transaction.annotation.Transactional;
 @Log
 @RequiredArgsConstructor
 public class OperadorServiceImpl implements CupoConsumidorService, CupoReversionService {
+
+    /** Fase 28d (modelo de cupos): el operador no tiene disponible para la factura. */
+    public static final String SIN_CUPO_OPERADOR = "SIN_CUPO_OPERADOR";
+
 
     private final UserQuotaOutputPort userQuotaPort;
     private final EmpresaQuotaOutputPort empresaQuotaPort;
@@ -40,35 +43,26 @@ public class OperadorServiceImpl implements CupoConsumidorService, CupoReversion
         UserQuota cuota = userQuotaPort.findByUserId(userId)
                 .orElseThrow(() -> new RecursoNoEncontradoException("No existe operador para el usuario ID " + userId));
 
-        if (cuota.getCurrentQuota().compareTo(monto) < 0) {
-            throw new ReglaDeNegocioException("Cupo insuficiente para el operador " + userId);
+        // Fase 28d (A5b): la comprobación y el descuento van en la misma sentencia (antes, leer y escribir por separado
+        // dejaba que dos negociaciones concurrentes del mismo operador perdieran una de las dos actualizaciones).
+        if (cuota.getCurrentQuota().compareTo(monto) < 0 || !userQuotaPort.descontar(userId, monto)) {
+            throw new ReglaDeNegocioException("Operador sin cupo disponible", SIN_CUPO_OPERADOR);
         }
-
-        cuota.setCurrentQuota(cuota.getCurrentQuota().subtract(monto));
-        userQuotaPort.save(cuota);
     }
 
     @Transactional
     @Override
     public void revertirCupo(Long userId, BigDecimal valor) {
-        UserQuota cuota = userQuotaPort.findByUserId(userId)
-                .orElseThrow(() -> new RecursoNoEncontradoException("No existe operador para el usuario ID " + userId));
-
-        cuota.setCurrentQuota(cuota.getCurrentQuota().add(valor));
-        userQuotaPort.save(cuota);
+        if (!userQuotaPort.devolver(userId, valor, false)) {
+            throw new RecursoNoEncontradoException("No existe operador para el usuario ID " + userId);
+        }
     }
 
     @Override
     @Transactional
     public void revertirCupoUsuario(Long userId, BigDecimal valor) {
-        userQuotaPort.findByUserId(userId)
-                .ifPresent(uq -> {
-                    uq.setCurrentQuota(
-                            uq.getCurrentQuota()
-                                    .add(valor)
-                                    .max(BigDecimal.ZERO));
-                    userQuotaPort.save(uq);
-                });
+        // Fase 28d (A5b): devolución atómica (limitada a cero, como antes); sin cupo registrado no hace nada.
+        userQuotaPort.devolver(userId, valor, true);
     }
 
     @Override
@@ -84,19 +78,11 @@ public class OperadorServiceImpl implements CupoConsumidorService, CupoReversion
     }
 
     private void aplicarReversionEmpresa(Long companyId, BigDecimal valor) {
-        EmpresaQuota empresaQuota = empresaQuotaPort.findByCompanyId(companyId).orElseThrow();
-
-        valor = valor.abs();
-
-        BigDecimal actual = empresaQuota.getCurrentQuota();
-        BigDecimal nuevo = actual.add(valor);
-
-        if (nuevo.compareTo(empresaQuota.getQuota()) > 0) {
-            nuevo = empresaQuota.getQuota();
+        // Fase 28d (P-22): MIN(techo, disponible + devuelto) en UNA sentencia (antes: leer, sumar con tope y guardar con
+        // @Version, que fallaba ante una negociación concurrente).
+        if (!empresaQuotaPort.devolverConTope(companyId, valor.abs())) {
+            throw new RecursoNoEncontradoException("La empresa " + companyId + " no tiene cupo (parametrización)");
         }
-        empresaQuota.setCurrentQuota(nuevo);
-
-        empresaQuotaPort.saveAndFlush(empresaQuota);
     }
 
     @Override

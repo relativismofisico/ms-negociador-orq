@@ -3,12 +3,12 @@ package com.negociadororq.infrastructure.persistence
 import com.mongodb.client.MongoClient
 import com.mongodb.client.MongoClients
 import com.negociadororq.application.port.output.ClockPort
-import com.negociadororq.application.port.output.CompanyOutputPort
-import com.negociadororq.application.port.output.NegociacionOutputPort
-import com.negociadororq.application.service.CupoReversionService
-import com.negociadororq.application.service.FacturaServiceImpl
+import com.negociadororq.application.port.output.OperacionPendienteOutputPort
 import com.negociadororq.application.service.FacturaVencimientoService
+import com.negociadororq.application.service.ReversionExactaService
 import com.negociadororq.application.mapper.EstadoFacturaMapper
+import com.negociadororq.domain.enums.EstadoFirma
+import com.negociadororq.domain.enums.EstadoNegociacion
 import com.negociadororq.infrastructure.persistence.adapter.FacturaAdapter
 import com.negociadororq.infrastructure.persistence.adapter.FacturaPatchAdapter
 import com.negociadororq.infrastructure.persistence.repository.FacturaPatchRepository
@@ -26,10 +26,14 @@ import java.time.LocalDateTime
 import java.time.ZoneOffset
 
 /**
- * Fase 28d (2.6): la colección "Facturas" la escriben ms-cargaFacturas-neg, ms-negociador-orq y ms-liquidador-neg.
+ * Fase 28d (2.6, #53): la colección "Facturas" la escriben ms-cargaFacturas-neg, ms-negociador-orq y ms-liquidador-neg.
  * Carga guarda campos que el documento de negociador no mapea (contacto de pagador y proveedor, fecha de validación y
  * la marca eventosPendientes / eventosPendientesDesde de la que depende su reconciliador de eventos). Un guardado de
- * documento completo desde negociador reemplaza la factura entera y los borra. Mongo 7 real.
+ * documento completo desde negociador reemplaza la factura entera y los borra: el negociador solo cambia estados por
+ * parche. Mongo 7 real.
+ *
+ * <p>Sobre la pila C → A (corrida 3): FacturaServiceImpl ya no existe (C la borró: código muerto), así que sus dos casos
+ * se reemplazan por los parches que usa el endoso; el vencimiento nocturno es el de A5.</p>
  */
 class FacturasCamposDeCargaIntegracionSpec extends Specification {
 
@@ -70,9 +74,10 @@ class FacturasCamposDeCargaIntegracionSpec extends Specification {
     }
 
     /** Factura tal como la deja ms-cargaFacturas-neg, con sus campos propios y la marca de eventos pendientes. */
-    void facturaDeCarga(String numero, String estadoNegociacion, LocalDate vencimiento) {
-        mongo.getCollection("Facturas").insertOne(new Document([
+    String facturaDeCarga(String numero, String estadoNegociacion, LocalDate vencimiento) {
+        def doc = new Document([
                 numeroFactura          : numero,
+                cufe                   : "CUFE-" + numero,
                 rutPagador             : "800",
                 rutProveedor           : "900",
                 estadoNegociacion      : estadoNegociacion,
@@ -84,7 +89,9 @@ class FacturasCamposDeCargaIntegracionSpec extends Specification {
                 telefonoProveedor      : "3000000002",
                 fechaValidacionFactura : Date.from(LocalDateTime.of(2026, 11, 1, 8, 0).toInstant(ZoneOffset.UTC)),
                 eventosPendientes      : true,
-                eventosPendientesDesde : Date.from(LocalDateTime.of(2026, 11, 16, 2, 59).toInstant(ZoneOffset.UTC))]))
+                eventosPendientesDesde : Date.from(LocalDateTime.of(2026, 11, 16, 2, 59).toInstant(ZoneOffset.UTC))])
+        mongo.getCollection("Facturas").insertOne(doc)
+        return doc.getObjectId("_id").toHexString()
     }
 
     Document leer(String numero) {
@@ -96,39 +103,37 @@ class FacturasCamposDeCargaIntegracionSpec extends Specification {
         CAMPOS_DE_CARGA.findAll { !d.containsKey(it) }
     }
 
-    def "cambiar el estado de firma de una factura conserva los campos de carga"() {
+    def "el endoso rechazado por vigencia deja la factura VENCIDA sin borrar los campos de carga"() {
         given:
-        facturaDeCarga("FC-1", "NEGOCIADA", LocalDate.of(2027, 1, 30))
+        def id = facturaDeCarga("FC-1", "NEGOCIADA", LocalDate.of(2027, 1, 30))
 
-        when:
-        new FacturaServiceImpl(facturas, parches).actualizarEstadoFirma("FC-1", "FIRMADA")
+        when: "lo que hace EndosoDescuentoServiceImpl al rechazar por vigencia (A3)"
+        parches.actualizarEstadoNegociacionPorId(id, "VENCIDA")
 
         then:
-        leer("FC-1").getString("estadoFirma") == "FIRMADA"
+        leer("FC-1").getString("estadoNegociacion") == "VENCIDA"
         camposPerdidos("FC-1") == []
         leer("FC-1").getBoolean("eventosPendientes")
     }
 
-    def "el cambio masivo de estado de firma conserva los campos de carga de cada factura"() {
+    def "el registro del endoso cambia firma y negociación por parche y conserva los campos de carga"() {
         given:
-        facturaDeCarga("FC-2", "NEGOCIADA", LocalDate.of(2027, 1, 30))
-        facturaDeCarga("FC-3", "NEGOCIADA", LocalDate.of(2027, 1, 30))
+        def id = facturaDeCarga("FC-2", "NEGOCIADA", LocalDate.of(2027, 1, 30))
 
         when:
-        new FacturaServiceImpl(facturas, parches).actualizarEstadoFirmaMasivo(["FC-2", "FC-3"], "FIRMADA")
+        parches.actualizarEstadoPorId(id, EstadoFirma.EN_REVISION, EstadoNegociacion.ENDOSADA)
 
         then:
-        ["FC-2", "FC-3"].every { leer(it).getString("estadoFirma") == "FIRMADA" }
         camposPerdidos("FC-2") == []
-        camposPerdidos("FC-3") == []
+        leer("FC-2").getBoolean("eventosPendientes")
     }
 
-    def "el proceso nocturno de vencimiento marca VENCIDA sin borrar los campos de carga"() {
+    def "el proceso nocturno de vencimiento (A5) marca VENCIDA sin borrar los campos de carga"() {
         given: "una factura sin negociar que vence en 5 días y otra que no vence"
         facturaDeCarga("FC-4", "SIN_NEGOCIAR", LocalDate.of(2026, 11, 21))
         facturaDeCarga("FC-5", "SIN_NEGOCIAR", LocalDate.of(2027, 3, 1))
-        def servicio = new FacturaVencimientoService(facturas, Stub(NegociacionOutputPort), Stub(CompanyOutputPort),
-                Mock(CupoReversionService), clock, parches)
+        def servicio = new FacturaVencimientoService(facturas, parches, Stub(OperacionPendienteOutputPort),
+                Mock(ReversionExactaService), clock)
 
         when:
         servicio.actualizarFacturasVencidas()

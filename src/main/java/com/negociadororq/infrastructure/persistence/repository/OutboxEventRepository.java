@@ -30,5 +30,13 @@ public interface OutboxEventRepository extends MongoRepository<OutboxEventEntity
      * @return cantidad de eventos enviados borrados
      */
     long deleteByMsPropietarioAndEnviadoTrueAndFechaEnvioBefore(String msPropietario, LocalDateTime limite);
+
+    /**
+     * Fase 28d: fallidos del servicio, para la alerta de revisión manual.
+     *
+     * @param msPropietario servicio dueño de los eventos
+     * @return cantidad de eventos fallidos
+     */
+    long countByMsPropietarioAndFallidoTrue(String msPropietario);
 }
 

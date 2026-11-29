@@ -22,8 +22,10 @@ public interface NegociacionOutputPort {
     Negociacion save(Negociacion negociacion);
 
     /**
-     * @param numeroFactura número de una factura incluida en la negociación
-     * @return la negociación que contiene esa factura, si existe
+     * Fase 28d (A2): un id nuevo de negociación, generado antes de tocar cupos (clave del registro exacto de lo
+     * descontado y del marcador del reconciliador).
+     *
+     * @return el id
      */
-    Optional<Negociacion> findByNumeroFactura(String numeroFactura);
+    String nuevoId();
 }

@@ -1,11 +1,10 @@
 package com.negociadororq.application.service;
 
 import com.negociadororq.application.dto.AprobacionRequestDto;
-import com.negociadororq.application.dto.ConfirmacionOtpRequestDto;
 
 /**
- * Orquesta la aprobación de un endoso de descuento vía OTP: primero se
- * solicita el código, luego se confirma.
+ * Orquesta la aprobación de un endoso de descuento vía OTP: aquí se solicita el código; la confirmación va por
+ * {@link ConfirmacionOtpService} (Fase 28d, A1: validación por HTTP).
  */
 public interface AprobacionEndosoDescuentoService {
 
@@ -15,8 +14,14 @@ public interface AprobacionEndosoDescuentoService {
     void solicitarOtp(AprobacionRequestDto request);
 
     /**
-     * @param request OTP recibido del actor y datos de la aprobación a confirmar
+     * Fase 28d (P-09, prompt 2.5): para el aviso del front, cuántas negociaciones esperan la firma de la empresa porque
+     * quedaron pedidas por un operador hoy desactivado (cualquier operador activo de la empresa puede firmarlas).
+     *
+     * @param rutEmpresa NIT de la empresa
+     * @return cuántas
      */
-    void confirmarOtp(ConfirmacionOtpRequestDto request);
+    default long contarEsperandoFirma(String rutEmpresa) {
+        return 0L;
+    }
 }
 

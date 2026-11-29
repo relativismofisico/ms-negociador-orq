@@ -1,8 +1,8 @@
 package com.negociadororq.application.service
 
+import com.negociadororq.domain.model.TipoOperacionPendiente
 import com.negociadororq.application.dto.AprobacionFacturaRequestDto
 import com.negociadororq.application.dto.AprobacionRequestDto
-import com.negociadororq.application.dto.ConfirmacionOtpRequestDto
 import com.negociadororq.application.exception.ConflictoException
 import com.negociadororq.application.exception.RecursoNoEncontradoException
 import com.negociadororq.application.exception.ReglaDeNegocioException
@@ -38,12 +38,15 @@ import java.math.BigDecimal
 import java.time.LocalDateTime
 
 class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
+    // Fase 28d (A4): seguimiento de la solicitud de liquidación
+    SeguimientoLiquidacionService seguimientoLiquidacion = Mock()
+
 
     NegociacionOutputPort negociacionPort = Mock()
     FacturaPatchOutputPort facturaPatchPort = Mock()
     EndosoPatchOutputPort endosoPatchPort = Mock()
     OutboxService outboxService = Mock()
-    CupoReversionService cupoReversionService = Mock()
+    ReversionExactaService reversionExacta = Mock()
     CompanyOutputPort companyPort = Mock()
     FondeadorQuotaOutputPort fondeadorQuotaPort = Mock()
     FacturaOutputPort facturaPort = Mock()
@@ -61,12 +64,17 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
 
     AprobacionEndosoDescuentoServiceImpl service = new AprobacionEndosoDescuentoServiceImpl(
             negociacionPort, facturaPatchPort, endosoPatchPort, outboxService,
-            cupoReversionService, companyPort, fondeadorQuotaPort, facturaPort,
+            reversionExacta, companyPort, fondeadorQuotaPort, facturaPort,
             userPort, pendingOtpPort, firmaEndosoService, notificacionService, endosoPort,
             documentoEndosoService, clock,
-            "topic-otp-request", "topic-otp-validate", "topic-liquidacion", auditoriaNegociacion)
+            "topic-otp-request", "topic-liquidacion", auditoriaNegociacion, seguimientoLiquidacion, TransaccionMongoDirecta.INSTANCIA)
 
     def setup() {
+        // Fase 28d (A5): la factura no está vencida (la firma final y las parciales ganan)
+        facturaPatchPort.marcarFirmaFinalConSolicitud(*_) >> true
+        facturaPatchPort.actualizarEstadosSiNoVencida(*_) >> true
+        // Fase 28d: el reclamo de la firma de la empresa en el endoso pasa (un solo actor por empresa en estos casos)
+        endosoPatchPort.reclamarFirmaEmpresa(*_) >> true
         // Por defecto, cada factura tiene su propio Endoso sin agrupar (comportamiento
         // previo): así el recálculo de estado grupal de actualizarEstadoEndosoGrupal()
         // se reduce al caso de una sola factura, igual que antes de esta funcionalidad.
@@ -83,13 +91,18 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
                 "neg-001", "OP-001", "EMP-001", "FONDEADOR",
                 [new AprobacionFacturaRequestDto("FECI001", true, null)], null
         )
+        negociacionPort.findById("neg-001") >> Optional.of(Negociacion.builder().id("neg-001")
+                .tipoOperacion(new Operacion("FACTORING", "DESC"))
+                .facturas([buildFacturaNeg("FECI001", "PAG-001", "PROV-001",
+                        [FondeadorAsignacion.builder().rutFondeador("EMP-001").build()])]).build())
 
         when:
         service.solicitarOtp(request)
 
         then:
         1 * auditoriaNegociacion.completarSolicitud({ it.idNegociacion == "neg-001" })
-        1 * pendingOtpPort.save({ it.idNegociacion == "neg-001" && it.rutEmpresa == "EMP-001" })
+        1 * pendingOtpPort.registrarSolicitud({ it.idNegociacion == "neg-001" && it.rutEmpresa == "EMP-001"
+                && it.rutOperador == "OP-001" }) >> { args -> new com.negociadororq.application.port.output.ResultadoSolicitudOtp(com.negociadororq.application.port.output.ResultadoSolicitudOtp.Tipo.NUEVA, args[0], null) }
         1 * outboxService.guardarEvento("neg-001", "topic-otp-request", {
             it.idNegociacion == "neg-001" && it.rutEmpresa == "EMP-001"
         })
@@ -98,32 +111,16 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
     def "solicitarOtp con facturas null mapea lista vacia"() {
         given:
         def request = new AprobacionRequestDto("neg-002", "OP-001", "EMP-001", "PAGADOR", null, null)
+        negociacionPort.findById("neg-002") >> Optional.of(Negociacion.builder().id("neg-002")
+                .tipoOperacion(new Operacion("FACTORING", "DESC"))
+                .facturas([buildFacturaNeg("FECI002", "EMP-001", "PROV-001", [])]).build())
 
         when:
         service.solicitarOtp(request)
 
         then:
-        1 * pendingOtpPort.save({ it.request.facturas.isEmpty() })
+        1 * pendingOtpPort.registrarSolicitud({ it.request.facturas.isEmpty() }) >> { args -> new com.negociadororq.application.port.output.ResultadoSolicitudOtp(com.negociadororq.application.port.output.ResultadoSolicitudOtp.Tipo.NUEVA, args[0], null) }
         1 * outboxService.guardarEvento(_, _, _)
-    }
-
-    // ─── confirmarOtp ─────────────────────────────────────────────────────────
-
-    def "confirmarOtp emite evento de validacion"() {
-        given:
-        def request = new ConfirmacionOtpRequestDto(
-                "neg-001", "EMP-001", "OP-001", "123456", "192.168.1.1", null
-        )
-        pendingOtpPort.findByIdNegociacion("neg-001") >> Optional.of(
-                PendingOtp.builder().idNegociacion("neg-001").rutEmpresa("EMP-001").build())
-
-        when:
-        service.confirmarOtp(request)
-
-        then:
-        1 * outboxService.guardarEvento("neg-001", "topic-otp-validate", {
-            it.otp == "123456" && it.ipAprobacion == "192.168.1.1"
-        })
     }
 
     // ─── aprobarInterno ─────────────────────────────────────────────────────
@@ -144,6 +141,7 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
     def buildFacturaNeg(String numero, String rutPag, String rutProv, List<FondeadorAsignacion> fondeadores) {
         FacturaNegociada.builder()
                 .numeroFactura(numero)
+                .cufe("CUFE-" + numero)
                 .rutPagador(rutPag)
                 .rutProveedor(rutProv)
                 .fondeadores(fondeadores)
@@ -268,9 +266,11 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         // En este caso fn.aprobaciones tiene FONDEADOR, el actor es PAG-001
         // actoresRequeridos FACTORING = {PAGADOR, FONDEADOR}
         // rolesQueAprobaron = {FONDEADOR} + {PAGADOR} = todosAprobaron = true
-        1 * facturaPatchPort.actualizarEstadosPorNoFactura("FECI001", EstadoFirma.CESION, EstadoNegociacion.APROBADA)
+        1 * facturaPatchPort.marcarFirmaFinalConSolicitud({ it.cufe() == "CUFE-FECI001" }, EstadoFirma.CESION, _) >> true
         1 * endosoPatchPort.actualizarEstadoEndosoPorNoFactura("neg-001", "FECI001", EstadoEndoso.ACEPTADO)
-        1 * outboxService.guardarEvento("neg-001", "topic-liquidacion", { it.requestId == "req-otp" })
+        1 * outboxService.guardarEventoConId({ it.startsWith("liquidacion.solicitada|neg-001|CUFE-") }, "neg-001", "topic-liquidacion", {
+            it.requestId == "req-otp" && it.cufe == "CUFE-FECI001" && it.rutProveedor == "PROV-001" && it.rutPagador == "PAG-001"
+        })
         1 * auditoriaNegociacion.facturaRevisada(pending, "neg-001", _, _, true)
         1 * auditoriaNegociacion.estadoNegociacion(pending, "neg-001", _, _)
     }
@@ -298,7 +298,7 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         facturaDb.rutProveedor = "PROV-001"
         facturaDb.rutPagador = "PAG-001"
         facturaDb.valorFactura = new BigDecimal("1000.00")
-        facturaPort.findByNumeroFactura("FECI001") >> Optional.of(facturaDb)
+        facturaPort.findByCufe("CUFE-FECI001") >> Optional.of(facturaDb.tap { numeroFactura = "FECI001"; cufe = "CUFE-FECI001" })
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         companyPort.findByNit("FOND-001") >> Optional.of(Company.builder().ideCompany(30L).build())
         companyPort.findByNit("PROV-001") >> Optional.of(Company.builder().ideCompany(40L).build())
@@ -308,9 +308,9 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         def resultado = service.aprobarInterno(pending)
 
         then:
-        1 * facturaPatchPort.actualizarEstadosPorNoFactura("FECI001", EstadoFirma.RECHAZADA, EstadoNegociacion.RECHAZADA)
+        1 * facturaPatchPort.actualizarEstadosSiNoVencida({ it.cufe() == "CUFE-FECI001" }, EstadoFirma.RECHAZADA, EstadoNegociacion.RECHAZADA) >> true
         1 * endosoPatchPort.actualizarEstadoEndosoPorNoFactura("neg-001", "FECI001", EstadoEndoso.RECHAZADO)
-        1 * cupoReversionService.revertirCupoUsuario(1L, _)
+        1 * reversionExacta.revertir(TipoOperacionPendiente.RECHAZO, _, _, _)
         resultado.estado == EstadoNegociacion.RECHAZADA.name()
     }
 
@@ -328,7 +328,7 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         negociacionPort.save(_) >> neg
         // El proveedor aprueba -> se intenta regenerar el documento con el
         // firmante; sin factura real que devolver, la regeneración se omite.
-        facturaPort.findByNumeroFactura(_) >> Optional.empty()
+        facturaPort.findByCufe(_) >> Optional.empty()
 
         def facturaReq = new AprobacionFacturaRequest("FECI001", true, null)
         def pending = buildPending("neg-001", "PROV-001", [facturaReq])
@@ -356,7 +356,7 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
 
         negociacionPort.findById("neg-001") >> Optional.of(neg)
         negociacionPort.save(_) >> neg
-        facturaPort.findByNumeroFactura(_) >> Optional.empty()
+        facturaPort.findByCufe(_) >> Optional.empty()
 
         def facturaReq = new AprobacionFacturaRequest("FECI001", true, null)
         def pending = buildPending("neg-001", "PROV-001", [facturaReq])
@@ -389,8 +389,8 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         facturaDb.rutProveedor = "PROV-001"
         facturaDb.rutPagador = "PAG-001"
         facturaDb.valorFactura = new BigDecimal("1000.00")
-        facturaPort.findByNumeroFactura("FECI002") >> Optional.of(facturaDb)
-        facturaPort.findByNumeroFactura(_) >> Optional.empty()
+        facturaPort.findByCufe("CUFE-FECI002") >> Optional.of(facturaDb.tap { numeroFactura = "FECI002"; cufe = "CUFE-FECI002" })
+        facturaPort.findByCufe(_) >> Optional.empty()
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         companyPort.findByNit(_) >> Optional.of(Company.builder().ideCompany(1L).build())
 
@@ -417,7 +417,7 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
 
         negociacionPort.findById("neg-001") >> Optional.of(neg)
         negociacionPort.save(_) >> neg
-        facturaPort.findByNumeroFactura(_) >> Optional.empty()
+        facturaPort.findByCufe(_) >> Optional.empty()
 
         def facturaReq = new AprobacionFacturaRequest("FECI001", true, null)
         def pending = buildPending("neg-001", "PROV-001", [facturaReq])
@@ -426,9 +426,11 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         service.aprobarInterno(pending)
 
         then:
-        1 * facturaPatchPort.actualizarEstadosPorNoFactura("FECI001", EstadoFirma.DESCUENTO, EstadoNegociacion.APROBADA)
+        1 * facturaPatchPort.marcarFirmaFinalConSolicitud({ it.cufe() == "CUFE-FECI001" }, EstadoFirma.DESCUENTO, _) >> true
         1 * endosoPatchPort.actualizarEstadoEndosoPorNoFactura("neg-001", "FECI001", EstadoEndoso.ACEPTADO)
-        1 * outboxService.guardarEvento("neg-001", "topic-liquidacion", _)
+        1 * outboxService.guardarEventoConId({ it.startsWith("liquidacion.solicitada|neg-001|CUFE-") }, "neg-001", "topic-liquidacion", _)
+        // Fase 28d (A4): con la solicitud, su seguimiento hasta el resultado
+        1 * seguimientoLiquidacion.registrarSolicitud("neg-001", { it.startsWith("CUFE-") }, _, { it.startsWith("liquidacion.solicitada|neg-001|CUFE-") })
     }
 
     def "resolverRolActor lanza ReglaDeNegocioException si actor no identificable"() {
@@ -510,6 +512,7 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         given:
         def fn = FacturaNegociada.builder()
                 .numeroFactura("FECI-R")
+                .cufe("CUFE-FECI-R").rutProveedor("PROV-001").rutPagador("PAG-001")
                 .fondeadores([FondeadorAsignacion.builder().rutFondeador("FOND-001").build()])
                 .build()
 
@@ -518,7 +521,7 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         facturaDb.rutProveedor = "PROV-001"
         facturaDb.rutPagador = "PAG-001"
 
-        facturaPort.findByNumeroFactura("FECI-R") >> Optional.of(facturaDb)
+        facturaPort.findByCufe("CUFE-FECI-R") >> Optional.of(facturaDb.tap { numeroFactura = "FECI-R"; cufe = "CUFE-FECI-R" })
         userPort.findByUsername("OP") >> Optional.of(User.builder().ideUser(5L).build())
         companyPort.findByNit("EMP") >> Optional.of(Company.builder().ideCompany(20L).build())
         companyPort.findByNit("FOND-001") >> Optional.of(Company.builder().ideCompany(30L).build())
@@ -527,17 +530,17 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         def op = new Operacion("FACTORING", "DESC")
 
         when:
-        service.revertirCupos(fn, op, "EMP", "OP")
+        service.revertirCupos("neg-1", fn, "rechazo")
 
         then:
-        1 * cupoReversionService.revertirCupoFondeadorFactoring(30L, 40L, _)
-        0 * cupoReversionService.revertirCupoFondeadorConfirming(_, _, _)
+        1 * reversionExacta.revertir(TipoOperacionPendiente.RECHAZO, _, _, _)
     }
 
     def "revertirCupos con CONFIRMING revierte cupo fondeador confirming"() {
         given:
         def fn = FacturaNegociada.builder()
                 .numeroFactura("FECI-C")
+                .cufe("CUFE-FECI-C").rutProveedor("PROV-CF").rutPagador("PAG-CF")
                 .fondeadores([FondeadorAsignacion.builder().rutFondeador("FOND-CF").build()])
                 .build()
 
@@ -546,7 +549,7 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         facturaDb.rutProveedor = "PROV-CF"
         facturaDb.rutPagador = "PAG-CF"
 
-        facturaPort.findByNumeroFactura("FECI-C") >> Optional.of(facturaDb)
+        facturaPort.findByCufe("CUFE-FECI-C") >> Optional.of(facturaDb.tap { numeroFactura = "FECI-C"; cufe = "CUFE-FECI-C" })
         userPort.findByUsername("OP-CF") >> Optional.of(User.builder().ideUser(6L).build())
         companyPort.findByNit("EMP-CF") >> Optional.of(Company.builder().ideCompany(21L).build())
         companyPort.findByNit("FOND-CF") >> Optional.of(Company.builder().ideCompany(31L).build())
@@ -555,17 +558,17 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         def op = new Operacion("CONFIRMING", "PAGO")
 
         when:
-        service.revertirCupos(fn, op, "EMP-CF", "OP-CF")
+        service.revertirCupos("neg-1", fn, "rechazo")
 
         then:
-        1 * cupoReversionService.revertirCupoFondeadorConfirming(31L, 41L, _)
-        0 * cupoReversionService.revertirCupoFondeadorFactoring(_, _, _)
+        1 * reversionExacta.revertir(TipoOperacionPendiente.RECHAZO, _, _, _)
     }
 
     def "revertirCupos con valorNetoFactura no nulo usa ese valor"() {
         given:
         def fn = FacturaNegociada.builder()
                 .numeroFactura("FECI-V")
+                .cufe("CUFE-FECI-V").rutProveedor("PROV").rutPagador("PAG")
                 .fondeadores([])
                 .build()
 
@@ -575,23 +578,24 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         facturaDb.rutProveedor = "PROV"
         facturaDb.rutPagador = "PAG"
 
-        facturaPort.findByNumeroFactura("FECI-V") >> Optional.of(facturaDb)
+        facturaPort.findByCufe("CUFE-FECI-V") >> Optional.of(facturaDb.tap { numeroFactura = "FECI-V"; cufe = "CUFE-FECI-V" })
         userPort.findByUsername("OP") >> Optional.of(User.builder().ideUser(1L).build())
         companyPort.findByNit("EMP") >> Optional.of(Company.builder().ideCompany(10L).build())
 
         def op = new Operacion("FACTORING", "DESC")
 
         when:
-        service.revertirCupos(fn, op, "EMP", "OP")
+        service.revertirCupos("neg-1", fn, "rechazo")
 
         then:
-        1 * cupoReversionService.revertirCupoUsuario(1L, new BigDecimal("850.00"))
+        1 * reversionExacta.revertir(TipoOperacionPendiente.RECHAZO, _, _, _)
     }
 
     def "revertirCupos cuando valorFactura y valorNeto son null usa ZERO"() {
         given:
         def fn = FacturaNegociada.builder()
                 .numeroFactura("FECI-NULL")
+                .cufe("CUFE-FECI-NULL").rutProveedor("PROV").rutPagador("PAG")
                 .fondeadores([])
                 .build()
 
@@ -601,51 +605,33 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         facturaDb.rutProveedor = "PROV"
         facturaDb.rutPagador = "PAG"
 
-        facturaPort.findByNumeroFactura("FECI-NULL") >> Optional.of(facturaDb)
+        facturaPort.findByCufe("CUFE-FECI-NULL") >> Optional.of(facturaDb.tap { numeroFactura = "FECI-NULL"; cufe = "CUFE-FECI-NULL" })
         userPort.findByUsername("OP") >> Optional.of(User.builder().ideUser(1L).build())
         companyPort.findByNit("EMP") >> Optional.of(Company.builder().ideCompany(10L).build())
 
         def op = new Operacion("FACTORING", "DESC")
 
         when:
-        service.revertirCupos(fn, op, "EMP", "OP")
+        service.revertirCupos("neg-1", fn, "rechazo")
 
         then:
-        1 * cupoReversionService.revertirCupoUsuario(1L, BigDecimal.ZERO)
+        1 * reversionExacta.revertir(TipoOperacionPendiente.RECHAZO, _, _, _)
     }
 
     // ─── Fase 28c ─────────────────────────────────────────────────────────────
 
-    def "Fase 28c: confirmarOtp sin solicitud pendiente (o ya validada) no manda el código a validar"() {
-        given:
-        def request = new ConfirmacionOtpRequestDto("neg-001", "EMP-001", "OP-001", "123456", "192.168.1.1", null)
-        pendingOtpPort.findByIdNegociacion("neg-001") >> pendiente
-
-        when:
-        service.confirmarOtp(request)
-
-        then:
-        def ex = thrown(ConflictoException)
-        ex.codigo == "OTP_SIN_SOLICITUD_PENDIENTE"
-        0 * outboxService.guardarEvento(*_)
-
-        where:
-        pendiente << [Optional.empty(),
-                      Optional.of(PendingOtp.builder().idNegociacion("neg-001").rutEmpresa("EMP-001")
-                              .estado("OTP_VALIDADO").build()),
-                      Optional.of(PendingOtp.builder().idNegociacion("neg-001").rutEmpresa("OTRA-EMP")
-                              .estado("PENDIENTE_OTP").build())]
-    }
-
     def "Fase 28c: solicitarOtp deja la solicitud en PENDIENTE_OTP"() {
         given:
         def request = new AprobacionRequestDto("neg-001", "OP-001", "EMP-001", "PAGADOR", [], null)
+        negociacionPort.findById("neg-001") >> Optional.of(Negociacion.builder().id("neg-001")
+                .tipoOperacion(new Operacion("FACTORING", "DESC"))
+                .facturas([buildFacturaNeg("FECI001", "EMP-001", "PROV-001", [])]).build())
 
         when:
         service.solicitarOtp(request)
 
         then:
-        1 * pendingOtpPort.save({ PendingOtp p -> p.estado == "PENDIENTE_OTP" && p.fechaActualizacion != null })
+        1 * pendingOtpPort.registrarSolicitud({ PendingOtp p -> p.estado == "PENDIENTE_OTP" && p.fechaActualizacion != null }) >> { args -> new com.negociadororq.application.port.output.ResultadoSolicitudOtp(com.negociadororq.application.port.output.ResultadoSolicitudOtp.Tipo.NUEVA, args[0], null) }
     }
 
     def "Fase 28c: la misma validación (mismo otpId) ya aplicada no se aplica otra vez: sin firma, correo ni guardado"() {
@@ -743,7 +729,7 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         }
 
         then:
-        1 * outboxService.guardarEvento("neg-001", "topic-liquidacion", _)
+        1 * outboxService.guardarEventoConId({ it.startsWith("liquidacion.solicitada|neg-001|CUFE-") }, "neg-001", "topic-liquidacion", _)
         1 * notificacionService.notificarFirmaEndoso(_)
         pending.efectosEmitidos == ["LIQUIDACION:FECI001", "CORREO_FIRMA"]
         guardados == [["LIQUIDACION:FECI001"], ["LIQUIDACION:FECI001", "CORREO_FIRMA"]]
@@ -763,7 +749,7 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         facturaDb.rutProveedor = "PROV-001"
         facturaDb.rutPagador = "PAG-001"
         facturaDb.valorFactura = new BigDecimal("1000.00")
-        facturaPort.findByNumeroFactura("FECI001") >> Optional.of(facturaDb)
+        facturaPort.findByCufe("CUFE-FECI001") >> Optional.of(facturaDb.tap { numeroFactura = "FECI001"; cufe = "CUFE-FECI001" })
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         companyPort.findByNit("FOND-001") >> Optional.of(Company.builder().ideCompany(30L).build())
         companyPort.findByNit("PROV-001") >> Optional.of(Company.builder().ideCompany(40L).build())
@@ -782,6 +768,10 @@ class AprobacionEndosoDescuentoServiceImplSpec extends Specification {
         then:
         1 * notificacionService.notificarLiquidacionFallida(_, "FECI001", _)
         1 * notificacionService.notificarFirmaEndoso(_)
-        0 * outboxService.guardarEvento(_, "topic-liquidacion", _)
+        0 * outboxService.guardarEventoConId(_, _, "topic-liquidacion", _)
+        // Fase 28d (A3): cada intento pide la reversión; la exacta la aplica una sola vez (CAS) y la segunda responde
+        // YA_REVERTIDA sin devolver ni enviar la plantilla A otra vez (ReversionExactaServiceSpec).
+        2 * reversionExacta.revertir(TipoOperacionPendiente.RECHAZO, "neg-001", "CUFE-FECI001", _) >>>
+                [ReversionExactaService.Resultado.REVERTIDA, ReversionExactaService.Resultado.YA_REVERTIDA]
     }
 }

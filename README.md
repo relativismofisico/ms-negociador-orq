@@ -121,14 +121,12 @@ java -version
 |---|---|
 | `liquidacion.solicitada` | Evento de solicitud de liquidación |
 | `otp.requested` | Solicitud de generación de OTP |
-| `otp.validate` | Solicitud de validación de OTP |
-| `otp.validate.response` | Respuesta de validación de OTP |
 | `notificacion.email` | Eventos de notificación por email |
 | `liquidacion.fallida` | Evento de liquidación fallida |
 
 ### Dependencias Externas
 
-- Servicio externo de validación y entrega de OTP (consume `otp.requested`, produce `otp.validate.response`).
+- ms-security-util: genera el OTP (consume `otp.requested`) y lo valida por HTTP (`POST /auth/internal/otp/validacion`, Fase 28d A1/A1b).
 - Servicio de liquidación (consume `liquidacion.solicitada`).
 - Servicio de notificación de emails (consume `notificacion.email`).
 
@@ -310,8 +308,6 @@ kafka:
   topics:
     liquidacion: liquidacion.solicitada
     otp-request: otp.requested
-    otp-validate: otp.validate
-    otp-validate-response: otp.validate.response
     notificacion-email: notificacion.email
     liquidacion-fallida: liquidacion.fallida
 
@@ -692,12 +688,14 @@ Validando OTP...
 
 | Código HTTP | Descripción |
 |---|---|
-| 202 | OTP recibido, validación en procesamiento asíncrono |
+| 202 | OTP validado por security (Fase 28d, A1: síncrono, por HTTP) y la firma siguió: correcto → firma; incorrecto con intentos → el pendiente sigue esperando el código |
 | 400 | Cuerpo malformado |
 | 401 | Token JWT inválido |
 | 403 | Rol no autorizado |
 | 404 | Negociación no encontrada |
+| 409 | `OTP_SIN_SOLICITUD_PENDIENTE`: no hay un pendiente del actor que espere el código (o ya se firmó) |
 | 422 | OTP inválido o expirado |
+| 503 | `SERVICIO_DEPENDIENTE_NO_DISPONIBLE`: security caído, lento o 5xx; nada cambió y se puede reintentar |
 | 500 | Error interno |
 
 ---
@@ -1166,7 +1164,7 @@ ms-negociador-orq/
     │   │   └── infrastructure/
     │   │       ├── kafka/
     │   │       │   ├── config/                  # Configuración de Kafka
-    │   │       │   ├── consumer/                # LiquidacionFallidaConsumer, OtpValidatedListener
+    │   │       │   ├── consumer/                # LiquidacionFallidaConsumer
     │   │       │   └── producer/                # Publicadores de eventos
     │   │       ├── persistence/
     │   │       │   ├── mongodb/                 # Adapters y repositories MongoDB
@@ -1254,7 +1252,7 @@ graph TB
     KAFKA --> OTP_SVC
     KAFKA --> LIQ_SVC
     KAFKA --> EMAIL_SVC
-    OTP_SVC -->|otp.validate.response| KAFKA_A
+    API -->|POST /auth/internal/otp/validacion| OTP_SVC
     LIQ_SVC -->|liquidacion.fallida| KAFKA_A
 ```
 
@@ -1294,7 +1292,7 @@ sequenceDiagram
     API->>DB_M: Guardar PendingOtp
     API->>DB_M: Guardar OutboxEvent (otp.requested)
     API-->>-C: 202 Accepted
-    K-->>API: otp.validate.response (OTP válido)
+    C->>API: POST /negociaciones/confirmar-otp (valida por HTTP en security, A1/A1b)
     API->>DB_M: Actualizar estados (CESION/DESCUENTO)
     API->>DB_M: Guardar OutboxEvent (liquidacion.solicitada)
 ```
@@ -1606,13 +1604,18 @@ db.outbox_event.updateOne(
 db.outbox_event.deleteOne({ _id: ObjectId("<id>"), msPropietario: "ms-negociador-orq", fallido: true })
 ```
 
+**Política de fallidos (Fase 28d):** los fallidos **nunca se borran solos**. Se conservan para revisión manual y,
+mientras exista alguno, `OutboxScheduler.alertarFallidos` deja cada 10 minutos el log ERROR
+`[OUTBOX-FALLIDO] … N evento(s) fallido(s)` (filtro de alerta; `outbox.fallidos.alerta-cron`,
+`OUTBOX_FALLIDOS_ALERTA_CRON`). Solo se descartan con el `deleteOne` de arriba, como decisión explícita.
+
 
 ## Firma por OTP: estados, reintentos e idempotencia (Fase 28c)
 
 La solicitud de firma (`pending_otp`) tiene estado:
 
 ```
-PENDIENTE_OTP --(otp.validate.response valido=true)--> OTP_VALIDADO --(firma estampada)--> FIRMADO
+PENDIENTE_OTP --(validación por HTTP valido=true)--> OTP_VALIDADO --(firma estampada)--> FIRMADO
                                                             \--(fallo permanente o reintentos agotados)--> FALLO_FIRMA
 ```
 
@@ -1626,7 +1629,8 @@ PENDIENTE_OTP --(otp.validate.response valido=true)--> OTP_VALIDADO --(firma est
   - el endoso guarda `firmasOtp` (`otpId:numeroFactura`) en la misma escritura que el PDF sellado, así que un reintento no sella dos veces;
   - en Confirming, un reintento con la firma ya estampada no regenera el documento, porque eso borraría la firma;
   - la aprobación del actor guarda su `otpId`: la misma validación otra vez no se aplica (ni correo, ni estado, ni eventos), y otro `otpId` da `ENDOSO_DUPLICADO`;
-  - un `otp.validate.response` sin solicitud activa se ignora (`[OTP-SIN-PENDIENTE]`).
+  - una validación sin solicitud activa se ignora (`[OTP-SIN-PENDIENTE]`), y una con la solicitud ya terminada, también
+    (`[OTP-VALIDACION-REPETIDA]`).
 
 | Propiedad | Default | Uso |
 |---|---|---|
@@ -1651,9 +1655,295 @@ Regla: este servicio **no guarda la factura completa**. Cambia sus estados con `
 
 | Dónde | Antes | Ahora |
 |---|---|---|
-| Endoso rechazado por vigencia vencida | `save` completo | `actualizarEstadoNegociacionPorId(id, "SIN_NEGOCIAR")` |
-| Proceso nocturno de vencimiento | `save` completo | `actualizarEstadoNegociacionPorId(id, "VENCIDA")` |
-| Cambio de estado de firma (uno o masivo) | `save` / `saveAll` | `actualizarEstadoFirmaPorIds(ids, estado)` |
+| Endoso rechazado por vigencia vencida (A3: queda VENCIDA) | `save` completo | `actualizarEstadoNegociacionPorId(id, "VENCIDA")` |
+| Proceso nocturno de vencimiento (A5) | `save` completo | `marcarVencidaSiCoincide` (compare-and-set por parche) |
+| Registro del endoso | — | `actualizarEstadoPorId(id, firma, negociación)` |
+
+`FacturaServiceImpl`, que cambiaba la firma con `save`/`saveAll`, ya no existe: la pila C la borró (código muerto).
 
 `ms-liquidador-neg` ya cambiaba la factura con un `updateFirst` condicional (NEGOCIADA → LIQUIDADA), así que no
 pisa la marca. La prueba `FacturasCamposDeCargaIntegracionSpec` (Mongo 7 real) reproduce el borrado anterior.
+
+## Solicitud de OTP por (negociación, empresa, operador) y firma única por empresa (Fase 28d)
+
+`pending_otp` tiene una solicitud por **(idNegociacion, rutEmpresa, rutOperador)**. `rutOperador` es un campo propio, copiado de la solicitud.
+
+`solicitarOtp` hace un alta atómica por esa clave:
+
+| La solicitud existente está… | Resultado |
+|---|---|
+| esperando código | se refresca (fecha y datos), sin crear otra |
+| en `OTP_VALIDADO` (firma en curso) | 409 `FIRMA_EN_CURSO` |
+| en `FALLO_FIRMA` o `ROL_NO_PERMITIDO` | se reemplaza por una nueva; log `[OTP-REEMPLAZO]` con contador |
+| firmada | 409 `FIRMA_EMPRESA_YA_REALIZADA` |
+
+- Dos solicitudes simultáneas del mismo actor las resuelve el índice único: la que choca reintenta como actualización.
+- `confirmarOtp` busca con la empresa y el operador del DTO; la validación de OTP, con los del evento.
+- Respaldo para solicitudes anteriores sin operador: se usan solo si hay una activa que encaje. Con varias, log `[OTP-AMBIGUO]` y no se firma.
+
+**Firma única por empresa.** Una sola firma por empresa en cada solicitud: el Proveedor en CONFIRMING, el Pagador y el Fondeador en FACTORING.
+- Al pedir el OTP, se rechaza con 409 `FIRMA_EMPRESA_YA_REALIZADA`, sin pedir OTP, si:
+  - la empresa ya aprobó esas facturas, o
+  - otro operador de la empresa tiene la firma en curso o ya firmó.
+- Al firmar, un reclamo atómico en el endoso (`firmasEmpresa`) impide un segundo bloque de la misma empresa (`ENDOSO_DUPLICADO`). Cubre el caso de dos operadores validando a la vez.
+
+### Despliegue (scripts en `db/manual`, mongosh)
+1. Desplegar el código nuevo.
+2. `mongo_28d_1_pending_otp_consulta_previa.js`: solo lectura; conteos de solicitudes sin operador y de claves repetidas.
+3. `mongo_28d_2_pending_otp_backfill_operador.js`: copia `request.rutOperador` a `rutOperador`. Idempotente.
+4. `mongo_28d_3_pending_otp_indice_unico.js`: índice único parcial (solo documentos con `rutOperador`). Se crea solo con 0 claves repetidas; los duplicados se revisan a mano y nunca se borran por script.
+
+Security no cambia: ya guarda el OTP por operador.
+
+## Opción A: base (Fase 28d)
+
+Primera pieza de la opción A, todavía **sin conectar a los flujos**. Cada flujo se conecta en su propio PR, encima de
+la identificación de la factura por CUFE (punto C).
+
+- **Tabla `operacion_pendiente`** (migración `V3__operacion_pendiente.sql`): una sola tabla para crear negociación,
+  rechazo, endoso rechazado, liquidación fallida y vencimiento.
+  - La clave natural es `negociacion|cufe` (`OperacionPendiente.clave`), nunca el número de factura.
+  - El alta es idempotente por `UNIQUE (tipo, clave_natural)`.
+  - Las transiciones son `UPDATE … WHERE estado = ?` (CAS).
+  - Columnas: datos mínimos, concesión (`lease_hasta`), intentos, fechas y último error.
+  - `datos` **nunca guarda información sensible**: ni el OTP ni un hash suyo, ni tokens, claves o secretos. El alta
+    rechaza un JSON con un campo así (`OperacionPendiente.exigirDatosNoSensibles`).
+  - En qa/prod (sin Flyway, `ddl-auto=validate`) se aplica a mano `db/manual/V3__operacion_pendiente.sql`, copia
+    exacta de la migración e idempotente (`IF NOT EXISTS`), **antes** de desplegar. Para verificarla:
+    `SHOW TABLES LIKE 'operacion_pendiente'` devuelve una fila.
+- **Reconciliador único** (`ReconciliadorOperacionesService`, con ShedLock): toma con concesión las operaciones que
+  siguen en un estado intermedio pasada la gracia y las reanuda con el `ReanudadorOperacion` de su tipo; cada flujo
+  aporta el suyo. Si una falla, queda su último error y se vuelve a tomar.
+  - Propiedades `operaciones.reconciliador.*`: intervalo 1 min, gracia 2 min, concesión 5 min, lote 50,
+    `max-intentos` 10 (`OPERACIONES_RECONCILIADOR_MAX_INTENTOS`).
+  - Pasado `max-intentos`, la operación pasa al estado terminal `REVISION_MANUAL` (CAS), con el log
+    `[OPERACION-PENDIENTE-ATASCADA]` y el contador `operaciones.pendientes.atascadas`; ya no se vuelve a tomar. Un
+    valor mayor que cero pide revisar la tabla.
+- **Cliente HTTP de la OTP** (`ValidacionOtpHttpAdapter`): llama a `POST /auth/internal/otp/validacion` de
+  ms-security-util (#88) con el JWT de servicio (`ms-negociador-orq`, HS384).
+  - Si security está caído, tarda más que el timeout o responde 5xx, devuelve 503 `SERVICIO_DEPENDIENTE_NO_DISPONIBLE`
+    sin cambiar nada.
+  - El código no se escribe en ningún log, ni un hash suyo.
+  - **Clave de idempotencia** (`ValidacionOtp.clave`, `ValidadorOtpPendiente`): `idNegociacion|rutEmpresa|rutOperador|n`,
+    sin el CUFE ni nada derivado del código, dentro de la regex de security (máx. 150). `n` es
+    `pending_otp.respuestasOtp`: las respuestas definitivas de security ya recibidas para ese pendiente.
+    - Solo avanza (CAS) cuando security responde. Un timeout, un 5xx o un 503 no lo avanzan: el reintento del mismo
+      intento reusa la clave y security no cuenta otro intento.
+    - Un código tecleado después de una respuesta usa `n + 1`.
+    - Misma clave con otro código: security no lo valida y devuelve el estado actual del OTP (el intento de esa clave
+      ya se contó); nunca aprueba por esa vía.
+    - `n` no se reinicia al refrescar o reemplazar la solicitud; el pendiente no debe borrarse mientras pueda volver a
+      pedirse el OTP del mismo actor (un pendiente nuevo reusaría claves ya vistas).
+    - La clave puede salir en los logs (`[OTP-HTTP] clave …`).
+  - Propiedades `otp.validacion.security-base-url` (`SECURITY_UTIL_BASE_URL`), `otp.validacion.timeout` (3 s) y
+    `security.act-as-operario-service-secret` (`ACT_AS_OPERARIO_SERVICE_SECRET`, sin valor por defecto: se exige al
+    usarlo).
+
+## Opción A, A1: OTP por HTTP en la firma y el código fuera del outbox (Fase 28d)
+
+- **`POST /negociaciones/confirmar-otp`** valida el código por HTTP (`ConfirmacionOtpServiceImpl`): llama a
+  `POST /auth/internal/otp/validacion` de ms-security-util (#88) con la clave `idNegociacion|rutEmpresa|rutOperador|n`
+  (ver "Opción A: base") y entrega la respuesta a la firma (`FirmaOtpService`): incorrecto con intentos → sigue
+  esperando; otro rechazo → se descarta; correcto → firma.
+  - **Un solo camino (A1b):** ni `otp.validate` ni `otp.validate.response`; el código no pasa por el outbox ni por
+    Kafka. Una validación llega una sola vez.
+  - Security caído, lento o 5xx: **503** sin cambiar nada (ni el estado ni `n`); el actor reintenta con la misma clave.
+  - El código ni un hash suyo salen en los logs.
+  - `FirmaOtpService` sigue idempotente por pendiente y `otpId` (dos confirmaciones simultáneas del mismo actor firman
+    una vez).
+  - **Orden de despliegue:** security (#88) primero, después negociador. Variables sin valor por defecto:
+    `SECURITY_UTIL_BASE_URL` y `ACT_AS_OPERARIO_SERVICE_SECRET` (el mismo valor en todos los servicios del ambiente).
+- **2.4, el código tecleado en el outbox viejo** (`outbox_event`): hasta la A1, un `otp.validate` enviado quedaba con el
+  código en claro 30-31 días y un fallido, para siempre. Con la A1 el código dejó de pasar por el outbox; con la A1b
+  (sin ambientes desplegados que drenar) se retiraron el tipo `otp.validate` y su limpieza propia. Un evento de ese
+  tipo, si existiera, pasaría a FALLIDO como topic desconocido sin publicarse (y conviene descartarlo a mano).
+  La política de fallidos (conservarlos con alerta) queda para todos los tipos.
+
+## Identificación de la factura por CUFE (Fase 28d, punto C, fase 1)
+
+El número de factura es el consecutivo de cada emisor: dos empresas tienen legítimamente su factura `1`. Negociador ya
+no lee ni escribe `Facturas` por el número solo.
+
+- **Al negociar** (`ResolutorFactura.resolverSolicitud`), cada factura se resuelve por **CUFE** (si el cliente lo manda)
+  o por **número + RUT del proveedor + RUT del pagador** (si falta el RUT del lado de la empresa que negocia, es el de
+  ella). Exactamente una; si no:
+  - `FACTURA_NO_ENCONTRADA` (404): ninguna coincide;
+  - `FACTURA_AMBIGUA` (409): más de una coincide (envíe el CUFE);
+  - `FACTURA_DE_OTRA_EMPRESA` (403): no es de la empresa que negocia (proveedor en FACTORING, pagador en CONFIRMING);
+  - `CUFE_NO_COINCIDE` (400): el CUFE no corresponde al número o a los RUT enviados.
+  - Se rechaza la solicitud entera, antes de reservar cupos.
+- **La negociación guarda por factura el `cufe` y los RUT de la base**, no los del cliente.
+- **Escrituras** (`FacturaPatchOutputPort.…PorCufe`): filtro `{cufe, rutProveedor, rutPagador}`; si ninguna factura
+  coincide, `FACTURA_NO_COINCIDE` (409) y no se escribe nada.
+- **Lecturas** de la factura de una negociación (aprobación, endoso, reversión, documento del endoso): por el CUFE de la
+  negociación (`ResolutorFactura.deLaNegociacion`). Los correos toman el valor por CUFE o de la negociación.
+- **`liquidacion.solicitada`** lleva `cufe`, `rutProveedor` y `rutPagador`; su id en el outbox es
+  `liquidacion.solicitada|<negociación>|<cufe>`: una segunda escritura no hace nada (nunca se sobrescribe ni se
+  reenvía).
+- **`liquidacion-fallida`** se revierte por `negociacionId` + `cufe`. Un evento sin ellos **no se ignora**: log
+  `[EVENTO-SIN-CUFE]`, contador `eventos.sin.cufe` y el evento queda fallido (reintentos y DLT).
+- **`POST /validaciones/facturas/vencimiento`** acepta además `cufe`, `rutProveedor` y `rutPagador` (opcionales); con
+  varias facturas del mismo número sin forma de distinguirlas responde `FACTURA_AMBIGUA`.
+- Se quitó `findFirstByNumeroFacturaOrderByIdDesc` (devolvía "la más reciente") y el `FacturaService` sin uso.
+- Sin migración: no hay datos reales. Fase 2 (consultas, auditoría, CSV de conciliación y front) aparte.
+
+
+## Opción A, A2: crear negociación mixta y auditoría por el outbox JDBC (Fase 28d)
+
+### Flujo de creación
+1. El id de la negociación se genera **antes** de tocar cupos (`NegociacionOutputPort.nuevoId()`).
+2. **Por factura, una transacción MySQL**: descuento de cupos, fila `operacion_pendiente` (`CREAR_NEGOCIACION`,
+   clave `negociacion|cufe`, estado `CUPOS_DESCONTADOS`) con lo descontado exacto y su contexto, y la auditoría
+   `CUPOS_DESCONTADOS` en `outbox_negociador`.
+3. **Una transacción Mongo** (MongoTransactionManager propio, no es bean: `@Transactional` sigue siendo solo JPA):
+   marcador `negociacion_marca` `{_id: <id>, tipo: CREADA}` (único), la negociación, las facturas `NEGOCIADA` y el correo
+   de creación con id determinista `negociacion-creada:<id>` (outbox Mongo propio).
+4. CAS `CUPOS_DESCONTADOS → COMPLETADA` por factura y auditoría `NEGOCIACION_CREADA`.
+
+**Rechazo de negocio** (sin cupo, vigencia, rol, factura no negociable…): esa factura queda fuera con su motivo y las
+demás se negocian, como siempre; su transacción MySQL se revirtió y no descontó nada. **Fallo técnico** (BD, caída,
+error que no es de negocio, decisión de John): aborta toda la creación, pone el marcador `CANCELADA` y revierte exacto lo
+ya descontado en las facturas anteriores (plantilla A una vez por factura). La excepción sube (500/503 como antes).
+
+### Reconciliador (`ReanudadorCrearNegociacion`)
+Una operación `CUPOS_DESCONTADOS` sin cambios pasada la gracia (`OPERACIONES_RECONCILIADOR_GRACIA`, por defecto 2 min):
+- inserta primero el marcador `CANCELADA`; si entra, la creación no llegó a Mongo: **revierte exacto** con la plantilla A;
+- si choca con `CANCELADA` (otra factura de la misma negociación ya la canceló): revierte también;
+- si choca con `CREADA`: la negociación existe; **completa** (repara `negociacionId` de la factura y CAS a `COMPLETADA`).
+
+Una petición lenta que llega a Mongo después de la cancelación encuentra el marcador `CANCELADA`: la transacción Mongo se
+deshace entera y responde **409 `NEGOCIACION_CANCELADA`** ("La negociación tardó demasiado en completarse y se canceló;
+los cupos reservados se restablecen. Vuelve a intentarlo."), nunca un 500.
+
+### Auditoría por el outbox JDBC de commons (cambio de comportamiento deliberado)
+**Toda** la auditoría del negociador sale por el outbox JDBC de ms-commons-util 0.6.2 (tabla `outbox_negociador`, V4 en
+Flyway y `db/manual/V4__outbox_negociador.sql`). Mismo topic, mismo formato de evento y mismas métricas que antes; el relay
+confirma con ack, reintenta con backoff y deja `FALLIDO` lo que agota los intentos.
+
+| Auditoría | ¿Atómica con el cambio? |
+|---|---|
+| `CUPOS_DESCONTADOS` (creación) | **Sí**: en la transacción MySQL del descuento |
+| `CUPOS_REVERTIDOS` (todas las reversiones) | **Sí**: en la transacción MySQL de la reversión |
+| `NEGOCIACION_CREADA` | No: después de la transacción Mongo (si el proceso muere entre ambas, falta el registro; la negociación y los cupos son correctos) |
+| `ENDOSO_REGISTRADO`, `ENDOSO_FIRMADO`, `NEGOCIACION_FACTURA_APROBADA`/`_RECHAZADA`, `NEGOCIACION_ESTADO_CAMBIADO` (y el cierre de la solicitud) | No: flujos solo Mongo; la fila del outbox MySQL se escribe después del cambio en Mongo |
+
+Los correos de las plantillas **A** (`OPERACION_REVERTIDA`) y **B** (`OPERACION_EN_REVISION`) van por el mismo outbox,
+en la misma transacción MySQL de la reversión o del paso a `REVISION_MANUAL`, con id `SHA-256(negociacion|cufe|A/B)`:
+un reintento no los duplica. Destinatarios: la empresa que inició (FACTORING → proveedor, CONFIRMING → pagador) y su
+contraparte. Sin CUFE ni datos internos en el correo.
+
+### Configuración, retención y eventos fallidos
+| Variable | Por defecto | Uso |
+|---|---|---|
+| `AUDITORIA_OUTBOX_ENABLED` | `true` | apagado vuelve al outbox Mongo viejo para la auditoría; los correos A/B **exigen** el outbox |
+| `AUDITORIA_OUTBOX_JDBC_TABLA` | `outbox_negociador` | tabla del outbox |
+| `AUDITORIA_OUTBOX_RETENCION` | `P30D` | se borran solo los `ENVIADO` más viejos que esto (limpieza cada hora) |
+| `AUDITORIA_OUTBOX_TIMEOUT_ACK` | `PT30S` | espera del ack de Kafka |
+
+Los `FALLIDO` **nunca** se borran solos: quedan con su `ultimo_error`, el gauge de fallidos los cuenta y alerta. Se
+reencolan a mano (`UPDATE outbox_negociador SET estado='PENDIENTE', intentos=0, proximo_intento=NOW(3) WHERE id=…`)
+cuando la causa está resuelta; ver "Runbook: eventos fallidos del outbox".
+
+### Despliegue
+1. `db/manual/V4__outbox_negociador.sql` antes de arrancar (en entornos con Flyway apagado).
+2. `db/manual` de Mongo: índice único implícito por `_id` en `negociacion_marca` (no requiere script).
+3. ms-commons-util 0.6.2 publicada antes.
+
+## Opción A, A3: rechazo y endoso rechazado por vigencia (Fase 28d)
+
+- **Rechazo en la firma** (`AprobacionEndosoDescuentoServiceImpl`): cuando un actor requerido rechaza, se revierten los cupos con `ReversionExactaService` (camino `RECHAZO`). Después siguen el aviso de liquidación fallida (con su marca de efecto ya emitido) y el estado RECHAZADA en Mongo.
+- **Endoso rechazado por vigencia** (`EndosoDescuentoServiceImpl`): si la vigencia del descuento del fondeador ya no permite endosar, se revierte (camino `ENDOSO_RECHAZADO`) y la factura queda VENCIDA: no vuelve a SIN_NEGOCIAR y no se puede negociar otra vez (decisión de John: ninguna factura vuelve sola a SIN_NEGOCIAR). Si la factura ya no existe en la base de datos, solo se revierte.
+- **Exacto y una sola vez**: se devuelve lo registrado en `operacion_pendiente` al crear la negociación (A2), con un CAS COMPLETADA → REVERTIDA. La auditoría `CUPOS_REVERTIDOS` va en la misma transacción MySQL. Un reintento, o un segundo camino sobre la misma factura, responde `YA_REVERTIDA`: no devuelve nada ni envía otro correo.
+- **Correos (decisión de John)**: la plantilla A solo sale cuando ningún otro correo informa la reversión.
+  - Rechazo: solo el correo existente "Factura rechazada" (`notificarLiquidacionFallida`), sin plantilla A.
+  - Endoso rechazado por vigencia: plantilla A, porque no tiene otro correo.
+  - Fallida (A4): solo su correo de liquidación fallida.
+  - La lista está en `ReversionExactaService.CON_CORREO_PROPIO`.
+- **Caída a mitad**: la reversión va primero. Si el proceso muere antes del cambio en Mongo, el reconciliador de firma (A1) reprocesa la solicitud y la reversión responde `YA_REVERTIDA`.
+- **Sin registro de lo descontado**: pasa a REVISION_MANUAL y envía la plantilla B; no se adivina el monto.
+
+## Opción A, A5: vencimiento nocturno (Fase 28d)
+
+`FacturaVencimientoService` (cron `facturas.vencimiento.cron`, con ShedLock) vence una factura a los 10 días o menos de su fecha de vencimiento solo si está **antes de la liquidación**. La tabla de estados la aprobó John:
+
+| Fila | Estado + firma | Qué hace |
+|---|---|---|
+| 1 a 4 | NEGOCIADA o ENDOSADA con firma SIN_CESION, SIN_DESCUENTO, EN_REVISION o EN_APROBACION; o SIN_NEGOCIAR con negociación y firma EN_REVISION o EN_APROBACION | VENCIDA y reversión exacta de los cupos, una vez por negociacion\|cufe, incluido el cupo del operador. Sale la plantilla A, porque el vencimiento no tiene otro correo |
+| 5 | CARGADA, o SIN_NEGOCIAR sin negociación viva | VENCIDA, sin cupos que devolver |
+| 6 | firma final (CESION, DESCUENTO, APROBACION) o seguimiento de liquidación registrado | no la toca: decide el seguimiento de A4 |
+| 7 a 11 | LIQUIDADA (con o sin giro), RECHAZADA, firma RECHAZADA (A4 cancelada), VENCIDA, BLOQUEADA, VENDIDA, INEXISTENTE | no la toca |
+
+- **Gana uno.** El job marca VENCIDA con un compare-and-set sobre el estado y la firma que leyó. La firma final de la aprobación también es un compare-and-set, condicionado a "no VENCIDA" (`FirmaFinalLiquidacion`).
+  - La firma final va en una transacción de Mongo junto con el evento `liquidacion.solicitada` y la marca `seguimientoLiquidacionPendiente`. La transacción se reintenta ante un conflicto transitorio.
+  - Si el job gana, la firma no pide la liquidación y la respuesta trae el código `FACTURA_VENCIDA`. Las aprobaciones parciales y el endoso tampoco reviven una factura VENCIDA.
+- **Seguimiento.** El seguimiento de la liquidación (MySQL) se escribe después de la transacción de Mongo.
+  - Si la instancia cae entre las dos escrituras, el reconciliador de operaciones registra el seguimiento y reencola la solicitud (`[LIQUIDACION-SEGUIMIENTO-REEMITIDO]`) para cualquier factura con `seguimientoLiquidacionPendiente`.
+  - El liquidador procesa esa solicitud una sola vez por negociacion\|cufe\|fecha.
+- **Reanudable.** Antes de revertir, la factura queda VENCIDA con `vencimientoReversionPendiente`. Si la corrida cae en medio, la siguiente retoma la reversión (`[VENCIMIENTO-REANUDADO]`) y no devuelve dos veces: la reversión exacta es idempotente.
+- **Consulta.** Busca por fecha de vencimiento hasta hoy + 10 días y por estado candidato.
+  - Índices: `db/manual/mongo_28d_a5_vencimiento_indices.js`, idempotente y con diagnóstico previo. Se aplica antes de desplegar.
+- **Regla general (decisión de John).** Ninguna factura vuelve sola a SIN_NEGOCIAR. El endoso rechazado por vigencia la deja VENCIDA (A3).
+
+## Opción A, A5b: una factura con negociación viva nunca está SIN_NEGOCIAR (Fase 28d)
+
+Invariante aprobada por John: una factura con una negociación viva nunca está SIN_NEGOCIAR, y si lo está, no tiene negociación viva.
+
+- **Mapeo.** `EstadoFacturaMapper` traduce PENDIENTE y PARCIAL a NEGOCIADA; antes daban SIN_NEGOCIAR y la factura podía negociarse otra vez, descontando cupos dos veces.
+  - El único camino que deja una factura en SIN_NEGOCIAR es la habilitación (CARGADA → SIN_NEGOCIAR), que hace un servicio externo; ninguno lo hace con una negociación viva.
+  - El endoso rechazado por vigencia la deja VENCIDA (A3).
+- **Guarda atómica (la definitiva).** `marcarComoNegociada` es un compare-and-set (`_id` y `estadoNegociacion = SIN_NEGOCIAR`) dentro de la transacción Mongo de la creación, que se reintenta ante un conflicto transitorio.
+  - Si no coincide, se aborta toda la creación: la transacción Mongo se deshace, el marcador queda CANCELADA y la reversión exacta devuelve los cupos (camino `NEGOCIACION_VIVA`).
+  - No se envía la plantilla A. La respuesta es 409 con el código `FACTURA_CON_NEGOCIACION_VIVA`.
+- **Choque del bloqueo optimista del cupo** (empresa o fondeador, ajuste de John): se vuelve a mirar la factura.
+  - Si ya tiene una negociación viva, la respuesta es 409 con `FACTURA_CON_NEGOCIACION_VIVA`.
+  - Si no, 409 con `CUPO_CONCURRENCIA_REINTENTAR`.
+  - En los dos casos se aborta la creación y se devuelve exacto lo descontado de las facturas anteriores de la solicitud, sin plantilla A. Antes esa factura quedaba rechazada con "cupo modificado" y las demás seguían.
+- **Verificación previa por registro**, antes de descontar cupos: si ya hay una creación viva (CUPOS_DESCONTADOS o COMPLETADA) para ese CUFE, la factura se rechaza con el mismo código.
+  - Una factura NEGOCIADA o ENDOSADA también se rechaza con ese código; los demás estados siguen como "no negociable".
+- **Cupo del operador.** Se descuenta y se devuelve en una sola sentencia SQL: el descuento solo si alcanza; la devolución suma, y en `revertirCupoUsuario` se limita a cero.
+  - Antes se leía y se escribía por separado, y dos operaciones concurrentes del mismo operador perdían actualizaciones.
+- **Diagnóstico.** `db/manual/mongo_28d_a5b_diagnostico_factura_negociacion_viva.js`, solo lectura: lista las facturas SIN_NEGOCIAR con negociación, para cruzarlas con `operacion_pendiente`. Se ejecuta cuando existan QA o producción.
+
+## Cupo indirecto: rechazo con montos y validación acumulada (Fase 28d, decisión de John)
+
+FACTORING indirecto: el proveedor no tiene asignación directa con el fondeador y negocia con el cupo de una oferta del fondeador hacia su pagador.
+
+- **El orden de la petición decide qué entra.**
+  - `crearNegociacion` procesa las facturas una a una, en el orden de la petición, y cada una en su propia transacción (`REQUIRES_NEW`).
+  - Cada factura se compara contra lo que quedaba del cupo del trío (fondeador, pagador, proveedor) al llegar a ella. El consumo de las anteriores ya está descontado.
+  - Entran mientras alcanza; las que no caben quedan fuera con `SIN_CUPO_INDIRECTO` y las demás siguen (resultado parcial, 201).
+  - Ejemplo: 3 facturas de 4.000 sobre 10.000 → entran la 1.ª y la 2.ª; la 3.ª, no.
+- **Antes de la primera factura**, `prepararCupoIndirecto` suma por trío las facturas de la petición y lee el disponible inicial (solo lectura).
+- **Respuesta.**
+  - El rechazo va en `rechazos[]`: `numeroFactura`, `codigo` y `mensaje` (el mismo texto de `errores`).
+  - Con `SIN_CUPO_INDIRECTO` incluye además `cupoIndirecto`, en BigDecimal exacto:
+    - `disponible` (lo que quedaba);
+    - `requerido` (el valor de la factura);
+    - `faltante`;
+    - `sumaPeticion` (la suma del trío en la petición);
+    - `disponibleInicial`;
+    - los NIT y nombres del pagador y del fondeador.
+  - El mensaje formatea los montos en pesos colombianos (`$12.000,50`).
+- **La sentencia atómica del descuento sigue siendo la barrera final.**
+  - `UPDATE ... WHERE current_quota >= :valor`.
+  - Si una negociación concurrente consumió el cupo entre la validación y el descuento, la factura cae por `SIN_CUPO_INDIRECTO` con lo que queda en ese momento.
+  - El cupo nunca queda negativo.
+
+## Modelo de cupos: operador y empresa (Fase 28d, decisiones de John del 2026-11-23)
+
+- **Negociar.** Descuenta el disponible del operador (`user_quota`) y el de la empresa (`parametrization`) una vez cada uno, en la MISMA transacción de la factura (`REQUIRES_NEW`). Los dos descuentos son sentencias condicionadas: `... - :v WHERE current_quota >= :v`.
+  - Si cualquiera no alcanza, la excepción deshace los dos: no se descuenta ninguno.
+  - El código distingue la causa: `SIN_CUPO_OPERADOR` o `SIN_CUPO_EMPRESA`.
+  - Ya no hay bloqueo optimista en el cupo de la empresa (`CUPO_EMPRESA_CONCURRENCIA` solo queda en el fondeador directo, como `CUPO_FONDEADOR_CONCURRENCIA`).
+- **Revertir** (creación abortada, rechazo, endoso por vigencia, vencimiento, liquidación fallida o cancelada). Una sentencia con tope, `MIN(techo, disponible + devuelto)`, en el operador (`LEAST(quota, GREATEST(current_quota + :v, 0))`), en la empresa y en el cupo indirecto (techo = `original_quota`).
+  - Es idempotente por el compare-and-set de `operacion_pendiente`.
+  - Tras una recarga con exposición viva, devolver ya no supera el techo: 10.000 → negocia 4.000 → recarga → revierte = 10.000, no 14.000.
+- **Recarga del cupo indirecto (P-20).** `UPDATE ... SET current_quota = original_quota` en una sentencia. Antes se leía la fila y se guardaba entera con JPA, y se perdía lo que otro escribiera en medio (un techo nuevo, por ejemplo). Recargar sigue restaurando el techo.
+- **Diseño completo** y decisiones abiertas (alta atómica del operador frente a la suma de techos, cambio del techo de la empresa): `_e2e-infra/pendientes/fase28d/diseno_modelo_cupos.md`.
+- **Techo con objetivo (D2/D4).** Si la empresa (`parametrization.objetivo`) o el operador (`user_quota.objetivo`, por ejemplo uno desactivado con objetivo 0) están en reducción, cada devolución aplica la fórmula de John con la fila bloqueada (`FOR UPDATE`) en la misma transacción (`CupoConObjetivo`):
+  - exposición nueva = MAX(techo − disponible − devuelto, 0);
+  - techo nuevo = MAX(objetivo, exposición nueva);
+  - disponible = techo nuevo − exposición nueva.
+
+  Lo que baja el techo de un operador baja también `parametrization.assigned_quota` de su empresa. Sin objetivo, el camino común sigue siendo una sola sentencia (`... AND objetivo IS NULL`).
+- **Advertencia.** Una factura liquidada NO libera cupo: solo lo hará el pago conciliado (D-16, que todavía no existe). Hasta entonces solo drenan las reversiones.

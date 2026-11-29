@@ -10,8 +10,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.negociadororq.domain.event.LiquidacionSolicitadaEvent;
 import com.negociadororq.domain.event.NotificacionEmailEvent;
 import com.negociadororq.domain.event.OtpRequestEvent;
-import com.negociadororq.domain.event.OtpValidateRequestEvent;
-import com.negociadororq.domain.event.OtpValidateResponseEvent;
 import com.negociadororq.infrastructure.kafka.producer.OutboxEventPublisher;
 import com.negociadororq.infrastructure.persistence.entity.OutboxEventEntity;
 import com.negociadororq.infrastructure.persistence.repository.OutboxEventRepository;
@@ -30,6 +28,10 @@ import org.springframework.transaction.annotation.Transactional;
  * Publica periódicamente los eventos pendientes del patrón Outbox de este servicio, reintentando hasta un máximo de
  * intentos. Lo que no se puede publicar (intentos agotados, topic no registrado) pasa a un estado terminal visible
  * ({@code fallido}), nunca a enviado: no hay pérdida silenciosa. Limpia a diario los enviados antiguos.
+ *
+ * <p>Fase 28d: el código tecleado ya no pasa por este outbox (A1: validación por HTTP; A1b: retirados el tipo
+ * {@code otp.validate} y su limpieza, sin ambientes desplegados que drenar). Los fallidos no se borran nunca: se
+ * conservan para revisión manual, con la alerta {@code [OUTBOX-FALLIDO]} mientras exista alguno.</p>
  */
 @Component
 @RequiredArgsConstructor
@@ -42,12 +44,6 @@ public class OutboxScheduler {
 
     @Value("${topics.otp-request}")
     private String topicRequestOtp;
-
-    @Value("${topics.otp-validate}")
-    private String topicValidateOtp;
-
-    @Value("${topics.otp-validate-response}")
-    private String topicValidateResponse;
 
     @Value("${topics.liquidacion}")
     private String liquidacionFactura;
@@ -84,8 +80,6 @@ public class OutboxScheduler {
         eventMap = new HashMap<>();
 
         eventMap.put(topicRequestOtp, OtpRequestEvent.class);
-        eventMap.put(topicValidateOtp, OtpValidateRequestEvent.class);
-        eventMap.put(topicValidateResponse, OtpValidateResponseEvent.class);
         eventMap.put(liquidacionFactura, LiquidacionSolicitadaEvent.class);
         eventMap.put(notificacionEmail, NotificacionEmailEvent.class);
         eventMap.put(topicAuditoria, AuditoriaAccionEvent.class);
@@ -191,6 +185,21 @@ public class OutboxScheduler {
         long borrados = repository.deleteByMsPropietarioAndEnviadoTrueAndFechaEnvioBefore(MS_PROPIETARIO,
                 LocalDateTime.now().minusDays(retencionDias));
         log.info("Limpieza del outbox: {} eventos enviados con más de {} días borrados", borrados, retencionDias);
+    }
+
+    /**
+     * Fase 28d: alerta de revisión manual. Mientras haya fallidos propios, deja el log ERROR {@code [OUTBOX-FALLIDO]}
+     * con la cantidad (filtro de alerta). Nunca los borra. Bajo ShedLock, cada 10 minutos.
+     */
+    @Scheduled(cron = "${outbox.fallidos.alerta-cron:0 */10 * * * *}")
+    @SchedulerLock(name = "ms-negociador-orq_outboxScheduler_alertarFallidos",
+            lockAtLeastFor = "PT30S", lockAtMostFor = "PT9M")
+    public void alertarFallidos() {
+        long fallidos = repository.countByMsPropietarioAndFallidoTrue(MS_PROPIETARIO);
+        if (fallidos > 0) {
+            log.error("[OUTBOX-FALLIDO] el outbox de {} tiene {} evento(s) fallido(s) sin publicar: se conservan para "
+                    + "revisión manual (no se borran)", MS_PROPIETARIO, fallidos);
+        }
     }
 
     private void incrementarIntentos(OutboxEventEntity evento) {

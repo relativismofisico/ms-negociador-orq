@@ -12,7 +12,7 @@ name: Karate E2E run (reusable)
 # containers, portado del mismo patron ya usado 7 veces esta sesion.
 #
 # Kafka con auto-startup deshabilitado a proposito: los 2 @KafkaListener
-# reales (LiquidacionFallidaConsumer/OtpValidatedListener) no los ejercita
+# reales (LiquidacionFallidaConsumer) no los ejercita
 # ningun escenario de Karate -- el container solo hace falta para que la app
 # no falle al arrancar el cliente Kafka.
 #
@@ -135,6 +135,16 @@ jobs:
         run: |
           mysql -h127.0.0.1 -P3306 -uroot -pe2e-root --default-character-set=utf8mb4 dbcompany < src/main/resources/db/migration/V2__reversion_cupos_factura.sql
 
+      # Fase 28d (A2): crear negociación registra lo descontado en operacion_pendiente (V3, sin entidad JPA).
+      - name: Aplicar V3 (operacion_pendiente; Flyway está apagado en el runner)
+        run: |
+          mysql -h127.0.0.1 -P3306 -uroot -pe2e-root --default-character-set=utf8mb4 dbcompany < src/main/resources/db/migration/V3__operacion_pendiente.sql
+
+      # Fase 28d (A2): toda la auditoría y los correos de la reversión salen por el outbox JDBC de commons (V4).
+      - name: Aplicar V4 (outbox_negociador; Flyway está apagado en el runner)
+        run: |
+          mysql -h127.0.0.1 -P3306 -uroot -pe2e-root --default-character-set=utf8mb4 dbcompany < src/main/resources/db/migration/V4__outbox_negociador.sql
+
       # Secretos aleatorios por corrida, enmascarados en el log y compartidos por la app y
       # Karate vía GITHUB_ENV. Ningún yml trae su valor; sin ellos la app no arranca.
       - name: Generar secretos JWT por corrida
@@ -149,6 +159,11 @@ jobs:
           echo "::add-mask::$LIQUIDADOR_SERVICE_PASSWORD_HASH"
           echo "LIQUIDADOR_SERVICE_USERNAME=ms-liquidador-neg" >> "$GITHUB_ENV"
           echo "LIQUIDADOR_SERVICE_PASSWORD_HASH=$LIQUIDADOR_SERVICE_PASSWORD_HASH" >> "$GITHUB_ENV"
+          # Fase 28d (A1): secreto del JWT de servicio con que confirmar-otp llama a security. En este job no hay
+          # security: SECURITY_UTIL_BASE_URL apunta a un puerto cerrado y confirmar-otp con un pendiente da 503.
+          ACT_AS_OPERARIO_SERVICE_SECRET="$(openssl rand -base64 48 | tr -d '\n')"
+          echo "::add-mask::$ACT_AS_OPERARIO_SERVICE_SECRET"
+          echo "ACT_AS_OPERARIO_SERVICE_SECRET=$ACT_AS_OPERARIO_SERVICE_SECRET" >> "$GITHUB_ENV"
 
       - name: Levantar el servicio en background
         env:
@@ -167,6 +182,7 @@ jobs:
           SPRING_KAFKA_LISTENER_AUTO_STARTUP: 'false'
           RATE_LIMIT_IP_ENABLED: 'false'
           LOGGING_LEVEL_ORG_HIBERNATE_SQL: WARN
+          SECURITY_UTIL_BASE_URL: http://127.0.0.1:1
         run: |
           nohup ./gradlew bootRun --console=plain > bootrun.log 2>&1 &
           echo $! > bootrun.pid

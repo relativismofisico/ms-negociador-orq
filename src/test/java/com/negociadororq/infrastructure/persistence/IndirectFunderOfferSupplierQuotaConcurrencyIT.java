@@ -55,14 +55,18 @@ import org.testcontainers.junit.jupiter.Testcontainers;
         "spring.flyway.enabled=false",
         "spring.jpa.hibernate.ddl-auto=none",
         "spring.sql.init.mode=always",
-        "spring.sql.init.schema-locations=classpath:test-schema/indirect_funder_offer_supplier_quota.sql"
+        "spring.sql.init.schema-locations=classpath:test-schema/indirect_funder_offer.sql,classpath:test-schema/indirect_funder_offer_supplier_quota.sql"
 })
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class IndirectFunderOfferSupplierQuotaConcurrencyIT {
 
     @Container
     @ServiceConnection
-    static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.0");
+    // Nombre integrity-e2e-tc-*: el aislamiento local solo admite contenedores con ese prefijo (sin él, el IT no se
+    // puede correr en local junto al resto de la suite).
+    static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.0")
+            .withCreateContainerCmdModifier(c -> c.withName("integrity-e2e-tc-mysql-"
+                    + java.util.UUID.randomUUID().toString().substring(0, 8)));
 
     @Autowired
     IndirectFunderOfferSupplierQuotaAdapter adapter;
@@ -76,6 +80,7 @@ class IndirectFunderOfferSupplierQuotaConcurrencyIT {
     @AfterEach
     void limpiar() {
         jdbcTemplate.update("DELETE FROM indirect_funder_offer_supplier_quota");
+        jdbcTemplate.update("DELETE FROM indirect_funder_offer");
     }
 
     @Test
@@ -83,6 +88,8 @@ class IndirectFunderOfferSupplierQuotaConcurrencyIT {
             throws InterruptedException {
         long offerId = 900L;
         long supplierId = 800L;
+        jdbcTemplate.update("INSERT INTO indirect_funder_offer (id, supplier_quota_template, cupo_version) VALUES (?, ?, 0)",
+                offerId, new BigDecimal("10000.00"));
 
         CountDownLatch listos = new CountDownLatch(2);
         CountDownLatch largada = new CountDownLatch(1);

@@ -1,5 +1,6 @@
 package com.negociadororq.application.port.output;
 
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 
@@ -11,45 +12,42 @@ import com.negociadororq.domain.model.Factura;
 public interface FacturaOutputPort {
 
     /**
-     * @param numeroFactura número de la factura
+     * @param cufe CUFE (único)
      * @return la factura, si existe
      */
-    Optional<Factura> findByNumeroFactura(String numeroFactura);
+    Optional<Factura> findByCufe(String cufe);
 
     /**
-     * @param numerosFactura números de factura a buscar
-     * @return las facturas encontradas para esos números
+     * Fase 28d (C): todas las facturas con ese número (el número es el consecutivo de cada emisor, no es único). Solo
+     * para resolver con las empresas ({@code ResolutorFactura}); nunca para elegir "la primera".
+     *
+     * @param numeroFactura número
+     * @return las facturas con ese número
      */
-    List<Factura> findByNumeroFacturaIn(List<String> numerosFactura);
+    List<Factura> findAllByNumeroFactura(String numeroFactura);
 
     /**
-     * @param numerosFactura números de factura a verificar
-     * @param rutPagador     RUT del pagador
-     * @return true si alguna de esas facturas pertenece a ese pagador
+     * Fase 28d (A5): candidatas del vencimiento nocturno.
+     *
+     * @param limite  fecha de vencimiento máxima (hoy + 10 días)
+     * @param estados estados de negociación candidatos
+     * @return las facturas que vencen hasta {@code limite} en esos estados
      */
-    boolean existsByNumeroFacturaInAndRutPagador(List<String> numerosFactura, String rutPagador);
+    List<Factura> findCandidatasVencimiento(LocalDate limite, List<String> estados);
 
     /**
-     * @param numerosFactura números de factura a verificar
-     * @param rutProveedor   RUT del proveedor
-     * @return true si alguna de esas facturas pertenece a ese proveedor
+     * @return Fase 28d (A5): las VENCIDA cuya reversión de cupos no terminó (caída a mitad de la corrida)
      */
-    boolean existsByNumeroFacturaInAndRutProveedor(List<String> numerosFactura, String rutProveedor);
+    List<Factura> findVencidasConReversionPendiente();
 
     /**
-     * @return las facturas negociadas pendientes de evaluar vencimiento
+     * @return Fase 28d (A5): las facturas con firma final y solicitud de liquidación sin seguimiento confirmado
      */
-    List<Factura> findFacturasPendientesVencimiento();
+    List<Factura> findConSeguimientoLiquidacionPendiente();
 
     /**
      * @param factura factura a persistir
      * @return la factura persistida
      */
     Factura save(Factura factura);
-
-    /**
-     * @param facturas facturas a persistir
-     * @return las facturas persistidas
-     */
-    List<Factura> saveAll(List<Factura> facturas);
 }

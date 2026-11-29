@@ -1,6 +1,5 @@
 package com.negociadororq.application.service;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,16 +22,16 @@ import com.negociadororq.application.port.output.NegociacionPatchOutputPort;
 import com.negociadororq.application.port.output.UserOutputPort;
 import com.negociadororq.application.util.VigenciaDescuentoValidator;
 import com.negociadororq.domain.enums.EstadoEndoso;
+import com.negociadororq.domain.enums.EstadoFactura;
 import com.negociadororq.domain.enums.EstadoFirma;
 import com.negociadororq.domain.enums.EstadoNegociacion;
 import com.negociadororq.domain.model.Company;
 import com.negociadororq.domain.model.Endoso;
 import com.negociadororq.domain.model.Factura;
 import com.negociadororq.domain.model.FacturaNegociada;
-import com.negociadororq.domain.model.FondeadorAsignacion;
 import com.negociadororq.domain.model.FondeadorQuota;
 import com.negociadororq.domain.model.Negociacion;
-import com.negociadororq.domain.model.User;
+import com.negociadororq.domain.model.TipoOperacionPendiente;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.java.Log;
 import org.springframework.transaction.annotation.Transactional;
@@ -55,11 +54,17 @@ public class EndosoDescuentoServiceImpl implements EndosoDescuentoService {
     private final CompanyOutputPort companyPort;
     private final FondeadorQuotaOutputPort fondeadorQuotaPort;
     private final UserOutputPort userPort;
-    private final CupoReversionService cupoReversionService;
+    /** Fase 28d (A2): reversión exacta de lo descontado al crear la negociación. */
+    private final ReversionExactaService reversionExacta;
     private final ClockPort clock;
     private final AuditoriaNegociacionService auditoria;
 
     private record FacturaValidada(String numeroFactura, Factura factura, FacturaNegociada facturaNegociada) {
+    }
+
+    /** Fase 28d (A5): una factura VENCIDA no se endosa (el job ya devolvió los cupos). */
+    private static boolean vencida(Factura factura) {
+        return EstadoFactura.VENCIDA.name().equals(factura.getEstadoNegociacion());
     }
 
     @Override
@@ -105,7 +110,8 @@ public class EndosoDescuentoServiceImpl implements EndosoDescuentoService {
                 continue;
             }
 
-            Factura factura = facturaPort.findByNumeroFactura(numeroFactura)
+            // Fase 28d (C): por el CUFE y los RUT de la negociación, no por el número.
+            Factura factura = new ResolutorFactura(facturaPort).buscarDeLaNegociacion(facturaNegociada)
                     .orElse(null);
 
             if (factura == null) {
@@ -113,13 +119,16 @@ public class EndosoDescuentoServiceImpl implements EndosoDescuentoService {
                 // negociación consumió cupos para esta factura, pero el documento
                 // ya no está en BD — no hay factura que revertir a SIN_NEGOCIAR,
                 // solo los cupos.
-                revertirCupos(facturaNegociada.getValorFactura(), facturaNegociada.getFondeadores(), tipoOperacion,
-                        request.getRutActor(), request.getRutOperador(),
-                        facturaNegociada.getRutProveedor(), facturaNegociada.getRutPagador());
+                reversionExacta.revertir(TipoOperacionPendiente.ENDOSO_RECHAZADO, request.getIdNegociacion(),
+                        facturaNegociada.getCufe(), "factura no existe en BD al endosar");
                 facturasRechazadas.add(numeroFactura + " (factura no existe en BD)");
                 continue;
             }
 
+            if (vencida(factura)) {
+                facturasRechazadas.add(numeroFactura + " (factura vencida)");
+                continue;
+            }
             boolean facturaYaEndosada = endosoPort.existsByNegociacionIdAndNumeroFactura(
                             request.getIdNegociacion(),
                             factura.getNumeroFactura());
@@ -130,14 +139,12 @@ public class EndosoDescuentoServiceImpl implements EndosoDescuentoService {
             }
 
             if (!vigenciaPermiteEndosar(factura, facturaNegociada, tipoOperacion)) {
-                BigDecimal valorFactura = Optional.ofNullable(factura.getValorNetoFactura())
-                        .orElse(factura.getValorFactura());
-                revertirCupos(valorFactura, facturaNegociada.getFondeadores(), tipoOperacion,
-                        request.getRutActor(), request.getRutOperador(),
-                        factura.getRutProveedor(), factura.getRutPagador());
-                factura.setEstadoNegociacion("SIN_NEGOCIAR");
-                // Fase 28d: solo el estado (un save() completo borraría los campos de carga)
-                facturaPatchPort.actualizarEstadoNegociacionPorId(factura.getId(), "SIN_NEGOCIAR");
+                reversionExacta.revertir(TipoOperacionPendiente.ENDOSO_RECHAZADO, request.getIdNegociacion(),
+                        facturaNegociada.getCufe(), "vigencia del descuento vencida");
+                // Fase 28d (A3, decisión de John): una factura no vuelve sola a SIN_NEGOCIAR; queda VENCIDA y no se
+                // puede negociar otra vez (solo se negocia desde SIN_NEGOCIAR).
+                factura.setEstadoNegociacion(EstadoFactura.VENCIDA.name());
+                facturaPatchPort.actualizarEstadoNegociacionPorId(factura.getId(), EstadoFactura.VENCIDA.name());
                 facturasRechazadas.add(numeroFactura + " (vigencia del descuento vencida)");
                 continue;
             }
@@ -329,44 +336,6 @@ public class EndosoDescuentoServiceImpl implements EndosoDescuentoService {
             return Optional.empty();
         }
         return fondeadorQuotaPort.findByFunderIdAndPayerId(funderId, payerId);
-    }
-
-    // Reversión de cupos para facturas rechazadas al endosar (vigencia vencida,
-    // o el documento ya no existe en BD): mismo bloque CupoReversionService que
-    // ya usa AprobacionEndosoDescuentoServiceImpl.revertirCupos para el rechazo
-    // por OTP, replicado acá porque ese método no está expuesto por ninguna
-    // interfaz inyectable (vive solo en esa clase, llamado internamente).
-    private void revertirCupos(BigDecimal valorFactura, List<FondeadorAsignacion> fondeadores, String tipoOperacion,
-            String rutEmpresa, String rutOperador, String rutProveedor, String rutPagador) {
-
-        BigDecimal valor = Optional.ofNullable(valorFactura).orElse(BigDecimal.ZERO);
-
-        userPort.findByUsername(rutOperador).map(User::getIdeUser)
-                .ifPresent(userId -> cupoReversionService.revertirCupoUsuario(userId, valor));
-
-        companyPort.findByNit(rutEmpresa).map(Company::getIdeCompany)
-                .ifPresent(companyId -> cupoReversionService.revertirCupoEmpresa(companyId, valor));
-
-        if (fondeadores == null) {
-            return;
-        }
-
-        for (FondeadorAsignacion fon : fondeadores) {
-            Long funderId = companyPort.findByNit(fon.getRutFondeador()).map(Company::getIdeCompany).orElse(null);
-            if (funderId == null) {
-                continue;
-            }
-
-            if ("FACTORING".equalsIgnoreCase(tipoOperacion)) {
-                companyPort.findByNit(rutProveedor).map(Company::getIdeCompany)
-                        .ifPresent(supplierId ->
-                                cupoReversionService.revertirCupoFondeadorFactoring(funderId, supplierId, valor));
-            } else if ("CONFIRMING".equalsIgnoreCase(tipoOperacion)) {
-                companyPort.findByNit(rutPagador).map(Company::getIdeCompany)
-                        .ifPresent(payerId ->
-                                cupoReversionService.revertirCupoFondeadorConfirming(funderId, payerId, valor));
-            }
-        }
     }
 
 }
