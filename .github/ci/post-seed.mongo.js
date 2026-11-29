@@ -34,7 +34,7 @@ db.Facturas.insertOne({
   valorFactura: NumberDecimal("7000000"),
   valorNetoFactura: NumberDecimal("6650000"),
   fechaEmisionFactura: ISODate("2026-08-01T00:00:00Z"),
-  fechaNegociacionFactura: ISODate("2026-08-20T00:00:00Z"),
+  fechaNegociacionFactura: new Date(Date.now() - 1 * 864e5) /* Fase 28d: relativa (antes 2026-08-20), como el seed del e2e */,
   fechavencimientoFactura: new Date(Date.now() + 180 * 864e5) /* Fase 28d (P-21): relativa; la fija de 2026-12-01 vencía */,
   estadoNegociacion: "NEGOCIADA", estadoFirma: "SIN_CESION",
   actores: [
@@ -60,8 +60,8 @@ db.negociacion.insertOne({
     rutProveedor: PROV, rutPagador: PAG,
     fondeadores: [{ rutFondeador: FON, nombreFondeador: "Karate CF Fondeador" }]
   }],
-  fechaCreacion: ISODate("2026-08-20T10:00:00Z"),
-  fechaUltimaActualizacion: ISODate("2026-08-20T10:00:00Z")
+  fechaCreacion: new Date(Date.now() - 1 * 864e5) /* Fase 28d: relativa (antes 2026-08-20), como el seed del e2e */,
+  fechaUltimaActualizacion: new Date(Date.now() - 1 * 864e5) /* Fase 28d: relativa */
 });
 
 print("seed ms-negociador-orq: negociacion=" + db.negociacion.countDocuments({ _id: NEG })
