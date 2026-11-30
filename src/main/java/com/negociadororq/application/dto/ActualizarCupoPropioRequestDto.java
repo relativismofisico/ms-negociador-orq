@@ -2,6 +2,7 @@ package com.negociadororq.application.dto;
 
 import java.math.BigDecimal;
 
+import com.negociadororq.application.dto.validacion.TasaMaxDosDecimales;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.PositiveOrZero;
@@ -31,6 +32,7 @@ public class ActualizarCupoPropioRequestDto {
         example = "2.5")
     @NotNull
     @PositiveOrZero
+    @TasaMaxDosDecimales
     private BigDecimal tasa;
 
     @Schema(description = "Tipo de descuento con el que se autofondea: FIJO (tarifa plena, sin tipo de tasa), "
@@ -47,6 +49,7 @@ public class ActualizarCupoPropioRequestDto {
     @Schema(description = "Tarifa plena: obligatoria solo cuando tipoDescuento es DINAMICO (ahí coexiste con "
         + "tasa, a diferencia de FIJO donde tasa se muestra como \"Tarifa Plena\" y esta no aplica)",
         example = "3.0")
+    @TasaMaxDosDecimales
     private BigDecimal tarifaPlena;
 
     @Schema(description = "Vigencia del descuento: durante todo el plazo de la factura, durante los primeros "
@@ -65,5 +68,6 @@ public class ActualizarCupoPropioRequestDto {
         + "de la factura. Obligatorio, 0 por defecto", example = "0")
     @NotNull
     @PositiveOrZero
+    @TasaMaxDosDecimales
     private BigDecimal porcentajeReserva;
 }

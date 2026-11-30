@@ -2,6 +2,7 @@ package com.negociadororq.application.dto;
 
 import java.math.BigDecimal;
 
+import com.negociadororq.application.dto.validacion.TasaMaxDosDecimales;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.NotNull;
 import lombok.AllArgsConstructor;
@@ -25,5 +26,6 @@ public class RentabilidadMinimaRequestDto {
 
     @Schema(description = "Rentabilidad mínima esperada, como tasa Efectivo Anual (EA). Obligatoria si activa=true.",
         example = "12.5")
+    @TasaMaxDosDecimales
     private BigDecimal valor;
 }
