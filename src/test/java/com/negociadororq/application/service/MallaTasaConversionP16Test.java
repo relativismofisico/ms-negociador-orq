@@ -82,7 +82,10 @@ class MallaTasaConversionP16Test {
     @Test
     @EnabledIfEnvironmentVariable(named = "MALLA_P16_CAPTURAR", matches = "1")
     void captura_la_referencia_con_el_codigo_en_double() throws IOException {
-        Files.createDirectories(REFERENCIA.getParent());
+        Path carpeta = REFERENCIA.toAbsolutePath().getParent();
+        if (carpeta != null) {
+            Files.createDirectories(carpeta);
+        }
         Files.write(REFERENCIA, generar(), StandardCharsets.UTF_8);
     }
 }
