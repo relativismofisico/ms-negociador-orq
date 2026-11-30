@@ -98,3 +98,33 @@ Feature: POST /tasas/conversion — Conversión de tasas
     And request { valor: 2.1, tipoTasa: 'TASA_MES_VENCIDO' }
     When method POST
     Then assert responseStatus >= 400
+
+  # ─── D-20 (decisión de John J-37): rechazo técnico a partir del 100 % mes anticipado ───
+  # Solo el límite técnico (i_mv = i_ma / (1 - i_ma) no existe en 100 %); los topes de negocio los define
+  # cada fondeador, no la plataforma.
+
+  @regression @full @production-safe
+  Scenario Outline: D-20: <valor> % mes anticipado se rechaza con 400 (a partir del 100 %)
+    Given path endpoint
+    And header Authorization = 'Bearer ' + tokenAdmin
+    And request { valor: <valor>, tipoTasa: 'TASA_MES_ANTICIPADO' }
+    When method POST
+    Then status 400
+    And match response.mensaje contains 'menor a 100%'
+
+    Examples:
+      | valor  |
+      | 100    |
+      | 100.01 |
+      | 150    |
+
+  @regression @full @production-safe
+  Scenario: D-20: 99.99 % mes anticipado es válida (200), MV = 999.900 % exacto
+    Given path endpoint
+    And header Authorization = 'Bearer ' + tokenAdmin
+    And request { valor: 99.99, tipoTasa: 'TASA_MES_ANTICIPADO' }
+    When method POST
+    Then status 200
+    And match response.tasaMesAnticipado == 99.99
+    And match response.tasaMesVencido == 999900
+
