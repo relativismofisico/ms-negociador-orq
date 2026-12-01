@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 
 import com.negociadororq.application.exception.RecursoNoEncontradoException;
@@ -95,11 +96,10 @@ class ReversionCuposIdempotenciaIT {
 
     @Container
     @ServiceConnection
-    // Nombre integrity-e2e-tc-*: el aislamiento local solo admite contenedores con ese prefijo (sin él, el IT no se
-    // puede correr en local junto al resto de la suite).
     static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.0")
-            .withCreateContainerCmdModifier(c -> c.withName("integrity-e2e-tc-mysql-"
-                    + java.util.UUID.randomUUID().toString().substring(0, 8)));
+            // solo contenedores con prefijo integrity-e2e, con sufijo único por corrida (sin choques)
+            .withCreateContainerCmdModifier(cmd -> cmd.withName(
+                    "integrity-e2e-tc-mysql-" + UUID.randomUUID().toString().substring(0, 8)));
 
     @TestConfiguration
     static class Operador {
