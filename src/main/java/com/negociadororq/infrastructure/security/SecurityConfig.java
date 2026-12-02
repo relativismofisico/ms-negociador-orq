@@ -198,7 +198,11 @@ public class SecurityConfig {
             AuthenticationEventPublisher authenticationEventPublisher,
             CuentaServicioAuthenticationProvider cuentaServicioAuthenticationProvider) throws Exception {
         // Fase 28d (J-06): las cuentas de servicio primero (hash actual o anterior); el resto sigue al proveedor de la base
+        // Con dos AuthenticationProvider como @Bean, Spring no arma el AuthenticationManager global y usa este mismo bean
+        // como global; el builder compartido lo tenía de padre, y un token que ningún proveedor resuelve delegaba en sí
+        // mismo sin fin (StackOverflowError: 500 o timeout). Sin padre, ese caso termina en el 401 de siempre.
         AuthenticationManager manager = http.getSharedObject(AuthenticationManagerBuilder.class)
+            .parentAuthenticationManager(null)
             .authenticationProvider(cuentaServicioAuthenticationProvider)
             .authenticationProvider(daoAuthenticationProvider)
             .build();
