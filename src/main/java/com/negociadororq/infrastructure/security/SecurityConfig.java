@@ -178,12 +178,32 @@ public class SecurityConfig {
         return provider;
     }
 
+    /**
+     * Fase 28d (J-06): rotación sin cortes de las cuentas de servicio.
+     *
+     * @param securityProperties cuentas de servicio
+     * @param passwordEncoder    bcrypt
+     * @return el proveedor
+     */
+    @Bean
+    public CuentaServicioAuthenticationProvider cuentaServicioAuthenticationProvider(
+            SecurityProperties securityProperties, BCryptPasswordEncoder passwordEncoder) {
+        return new CuentaServicioAuthenticationProvider(securityProperties, passwordEncoder);
+    }
+
     @Bean
     public AuthenticationManager authenticationManager(
             HttpSecurity http,
             DaoAuthenticationProvider daoAuthenticationProvider,
-            AuthenticationEventPublisher authenticationEventPublisher) throws Exception {
+            AuthenticationEventPublisher authenticationEventPublisher,
+            CuentaServicioAuthenticationProvider cuentaServicioAuthenticationProvider) throws Exception {
+        // Fase 28d (J-06): las cuentas de servicio primero (hash actual o anterior); el resto sigue al proveedor de la base
+        // Con dos AuthenticationProvider como @Bean, Spring no arma el AuthenticationManager global y usa este mismo bean
+        // como global; el builder compartido lo tenía de padre, y un token que ningún proveedor resuelve delegaba en sí
+        // mismo sin fin (StackOverflowError: 500 o timeout). Sin padre, ese caso termina en el 401 de siempre.
         AuthenticationManager manager = http.getSharedObject(AuthenticationManagerBuilder.class)
+            .parentAuthenticationManager(null)
+            .authenticationProvider(cuentaServicioAuthenticationProvider)
             .authenticationProvider(daoAuthenticationProvider)
             .build();
         // ProviderManager.build() no conecta un AuthenticationEventPublisher por
