@@ -4,10 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
@@ -335,8 +332,11 @@ class ConservacionCuposIT {
         assertIguales(tras, cupos());
         assertThat(estado(e)).isEqualTo(ReversionExactaService.CUPOS_DESCONTADOS);
         assertThat(correosA(e)).isZero();
-        verify(facturaPatchPort, never()).actualizarEstadoFirmaPorCufe(any(), any());
-        verify(notificacionService, never()).notificarLiquidacionFallida(any(), anyString(), anyString());
+        // Nombres calificados: sin imports estáticos nuevos, para no chocar con los de A5 al fusionar.
+        org.mockito.Mockito.verify(facturaPatchPort, org.mockito.Mockito.never())
+                .actualizarEstadoFirmaPorCufe(any(), any());
+        org.mockito.Mockito.verify(notificacionService, org.mockito.Mockito.never()).notificarLiquidacionFallida(any(),
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString());
     }
 
     // ─── apoyo ─────────────────────────────────────────────────────────────────────────────────────────────────────
