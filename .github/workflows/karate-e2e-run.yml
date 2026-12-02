@@ -62,16 +62,6 @@ jobs:
           --health-timeout=5s
           --health-retries=10
 
-      mongo:
-        image: mongo:7
-        ports:
-          - 27017:27017
-        options: >-
-          --health-cmd="mongosh --quiet --eval 'db.runCommand({ping:1})' || mongo --quiet --eval 'db.runCommand({ping:1})'"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-
       redis:
         image: redis:7-alpine
         ports:
@@ -101,6 +91,17 @@ jobs:
     steps:
       - name: Checkout código
         uses: actions/checkout@v4
+
+      # Mongo como replica set de un nodo (Fase 28d, A2): crear una negociación guarda en Mongo dentro de una transacción
+      # (TransaccionMongoAdapter), que exige replica set; con el servicio standalone la creación respondía 500. Los
+      # `services:` de GitHub Actions no aceptan argumentos de arranque (--replSet), por eso se levanta con docker run,
+      # como en carga, notificaciones, instrucciones y postliquidación.
+      - name: Mongo (replica set de un nodo)
+        run: |
+          docker run -d --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.runCommand({ping:1}).ok' > /dev/null 2>&1 && break; sleep 2; done
+          docker exec mongo mongosh --quiet --eval "try { rs.status() } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'localhost:27017'}]}) }"
+          for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'quit(db.hello().isWritablePrimary ? 0 : 1)' && break; sleep 2; done
 
       - name: Configurar JDK 17
         uses: actions/setup-java@v4
@@ -175,7 +176,7 @@ jobs:
           SPRING_FLYWAY_ENABLED: 'false'
           SPRING_JPA_HIBERNATE_DDL_AUTO: update
           SPRING_JPA_SHOW_SQL: 'false'
-          SPRING_DATA_MONGODB_URI: mongodb://127.0.0.1:27017/DB_Facturas
+          SPRING_DATA_MONGODB_URI: mongodb://127.0.0.1:27017/DB_Facturas?directConnection=true
           SPRING_DATA_REDIS_HOST: 127.0.0.1
           SPRING_DATA_REDIS_PORT: '6379'
           SPRING_KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:9092
