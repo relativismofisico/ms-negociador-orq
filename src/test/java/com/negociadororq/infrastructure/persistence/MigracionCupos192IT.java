@@ -285,6 +285,56 @@ class MigracionCupos192IT {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM cupos_respaldo_v9_negociador", Integer.class)).isZero();
     }
 
+    /**
+     * P-14 (punto 6): la V11 lleva rate a DECIMAL(10,4) sin cambiar ningún valor, es repetible (db/manual idéntica),
+     * guarda 1.2345 exacto y la reversa vuelve a DECIMAL(38,2).
+     */
+    @Test
+    void v11_lleva_la_tasa_por_proveedor_a_10_4_sin_cambiar_valores_repetible_y_con_reversa() throws IOException {
+        baseAnterior();
+        jdbc.update("INSERT INTO indirect_funder_offer_supplier_quota (offer_id, supplier_id, rate, quota, current_quota,"
+                + " original_quota) VALUES (1, 1, 1.25, 100.00, 100.00, 100.00), (1, 2, NULL, 100.00, 100.00, 100.00)");
+        List<Map<String, Object>> antes = valores();
+        assertThat(Files.readString(Path.of("db/manual/V11__tasa_proveedor_decimal_10_4.sql")))
+                .isEqualTo(Files.readString(Path.of("src/main/resources/db/migration/V11__tasa_proveedor_decimal_10_4.sql")));
+
+        correrManual("V11__tasa_proveedor_decimal_10_4.sql", "historial_v11_a");
+        assertThat(tipo("rate")).isEqualTo("decimal(10,4)");
+        assertThat(jdbc.queryForList("SELECT rate FROM indirect_funder_offer_supplier_quota ORDER BY id", BigDecimal.class))
+                .satisfiesExactly(r -> assertThat(r).isEqualByComparingTo("1.25"), r -> assertThat(r).isNull());
+        assertThat(tipo("quota")).isEqualTo("decimal(38,2)");
+
+        correrManual("V11__tasa_proveedor_decimal_10_4.sql", "historial_v11_b");
+        assertThat(tipo("rate")).isEqualTo("decimal(10,4)");
+
+        jdbc.update("UPDATE indirect_funder_offer_supplier_quota SET rate = 1.2345 WHERE supplier_id = 1");
+        assertThat(jdbc.queryForObject("SELECT rate FROM indirect_funder_offer_supplier_quota WHERE supplier_id = 1",
+                BigDecimal.class)).isEqualTo(new BigDecimal("1.2345"));
+        assertThatThrownBy(() -> correrManual("V11__tasa_proveedor_decimal_10_4_reversa.sql", "historial_v11_r1"))
+                .hasStackTraceContaining("Reversa V11 negociador detenida");
+        assertThat(tipo("rate")).isEqualTo("decimal(10,4)");
+
+        jdbc.update("UPDATE indirect_funder_offer_supplier_quota SET rate = 1.25 WHERE supplier_id = 1");
+        correrManual("V11__tasa_proveedor_decimal_10_4_reversa.sql", "historial_v11_r2");
+        assertThat(tipo("rate")).isEqualTo("decimal(38,2)");
+        assertThat(valores()).hasSize(antes.size());
+        assertThat(jdbc.queryForObject("SELECT rate FROM indirect_funder_offer_supplier_quota WHERE supplier_id = 1",
+                BigDecimal.class)).isEqualByComparingTo("1.25");
+    }
+
+    /** P-14: un valor que no cabe en DECIMAL(10,4) detiene la V11 sin convertir nada. */
+    @Test
+    void v11_se_detiene_si_una_tasa_no_cabe_en_10_4() throws IOException {
+        baseAnterior();
+        jdbc.update("INSERT INTO indirect_funder_offer_supplier_quota (offer_id, supplier_id, rate) VALUES (1, 1, 1234567.00)");
+
+        assertThatThrownBy(() -> correrManual("V11__tasa_proveedor_decimal_10_4.sql", "historial_v11_x"))
+                .hasStackTraceContaining("V11 negociador detenida");
+        assertThat(tipo("rate")).isEqualTo("decimal(38,2)");
+        assertThat(jdbc.queryForObject("SELECT rate FROM indirect_funder_offer_supplier_quota", BigDecimal.class))
+                .isEqualByComparingTo("1234567.00");
+    }
+
     /** Las sentencias de la V9 sin comentarios ni la transacción propia de la copia manual (3a). */
     private static String sinTransaccionPropia(String sql) {
         return sql.replace("V9 negociador detenida y revertida:", "V9 negociador detenida:").lines()

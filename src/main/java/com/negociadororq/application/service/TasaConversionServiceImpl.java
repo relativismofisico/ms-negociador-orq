@@ -6,6 +6,7 @@ import java.util.Set;
 
 import com.negociadororq.application.dto.TasaConversionResponseDto;
 import com.negociadororq.application.exception.PeticionInvalidaException;
+import com.negociadororq.application.util.PotenciaDecimal;
 
 /**
  * Convierte una tasa entre Tasa Efectiva Anual (EA), Tasa Mes Vencido (interés compuesto pagado
@@ -28,7 +29,7 @@ public class TasaConversionServiceImpl implements TasaConversionService {
     private static final Set<String> TIPOS_VALIDOS =
         Set.of("TASA_EFECTIVA_ANUAL", "TASA_MES_VENCIDO", "TASA_MES_ANTICIPADO");
 
-    private static final double MESES_POR_ANIO = 12.0;
+    private static final long MESES_POR_ANIO = 12L;
     private static final BigDecimal CIEN = BigDecimal.valueOf(100);
     private static final int ESCALA_RESULTADO = 4;
 
@@ -36,11 +37,13 @@ public class TasaConversionServiceImpl implements TasaConversionService {
     public TasaConversionResponseDto convertir(BigDecimal valor, String tipoTasa) {
         validar(valor, tipoTasa);
 
-        double fraccionOriginal = valor.doubleValue() / CIEN.doubleValue();
-        double fraccionMesVencido = aMesVencido(fraccionOriginal, tipoTasa);
+        BigDecimal fraccionOriginal = PotenciaDecimal.fraccion(valor);
+        BigDecimal fraccionMesVencido = aMesVencido(fraccionOriginal, tipoTasa);
 
-        double fraccionEfectivaAnual = Math.pow(1.0 + fraccionMesVencido, MESES_POR_ANIO) - 1.0;
-        double fraccionMesAnticipado = fraccionMesVencido / (1.0 + fraccionMesVencido);
+        BigDecimal fraccionEfectivaAnual = PotenciaDecimal.elevar(BigDecimal.ONE.add(fraccionMesVencido), MESES_POR_ANIO, 1)
+                .subtract(BigDecimal.ONE, PotenciaDecimal.RESULTADO);
+        BigDecimal fraccionMesAnticipado = fraccionMesVencido.divide(BigDecimal.ONE.add(fraccionMesVencido),
+                PotenciaDecimal.RESULTADO);
 
         return TasaConversionResponseDto.builder()
                 .valorOriginal(valor)
@@ -51,17 +54,18 @@ public class TasaConversionServiceImpl implements TasaConversionService {
                 .build();
     }
 
-    private double aMesVencido(double fraccion, String tipoTasa) {
+    private BigDecimal aMesVencido(BigDecimal fraccion, String tipoTasa) {
         return switch (tipoTasa) {
             case "TASA_MES_VENCIDO" -> fraccion;
-            case "TASA_EFECTIVA_ANUAL" -> Math.pow(1.0 + fraccion, 1.0 / MESES_POR_ANIO) - 1.0;
-            case "TASA_MES_ANTICIPADO" -> fraccion / (1.0 - fraccion);
+            case "TASA_EFECTIVA_ANUAL" -> PotenciaDecimal.elevar(BigDecimal.ONE.add(fraccion), 1, MESES_POR_ANIO)
+                    .subtract(BigDecimal.ONE, PotenciaDecimal.RESULTADO);
+            case "TASA_MES_ANTICIPADO" -> fraccion.divide(BigDecimal.ONE.subtract(fraccion), PotenciaDecimal.RESULTADO);
             default -> throw new PeticionInvalidaException("Tipo de tasa no soportado: " + tipoTasa);
         };
     }
 
-    private BigDecimal aPorcentaje(double fraccion) {
-        return BigDecimal.valueOf(fraccion * CIEN.doubleValue()).setScale(ESCALA_RESULTADO, RoundingMode.HALF_UP);
+    private BigDecimal aPorcentaje(BigDecimal fraccion) {
+        return fraccion.multiply(CIEN).setScale(ESCALA_RESULTADO, RoundingMode.HALF_UP);
     }
 
     private void validar(BigDecimal valor, String tipoTasa) {

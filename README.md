@@ -1947,3 +1947,10 @@ FACTORING indirecto: el proveedor no tiene asignación directa con el fondeador 
 
   Lo que baja el techo de un operador baja también `parametrization.assigned_quota` de su empresa. Sin objetivo, el camino común sigue siendo una sola sentencia (`... AND objetivo IS NULL`).
 - **Advertencia.** Una factura liquidada NO libera cupo: solo lo hará el pago conciliado (D-16, que todavía no existe). Hasta entonces solo drenan las reversiones.
+
+## Dinero en Mongo: Decimal128 (Fase 28d, P-15)
+
+- Los montos (`BigDecimal`) de los documentos Mongo se guardan como **Decimal128** (`NumberDecimal`), no como texto. Lo configura `MongoDineroConfig`, porque Spring Data MongoDB 4.5 guarda `BigDecimal` como String por defecto y Spring Boot 3.5 no tiene propiedad para cambiarlo.
+- Los documentos viejos, con el monto como texto, se siguen leyendo.
+- **No sumar, ordenar ni comparar dinero como texto** en consultas o agregaciones Mongo.
+- Los seeds (`.github/ci/*.mongo.js` y los del e2e) usan `NumberDecimal("…")`.

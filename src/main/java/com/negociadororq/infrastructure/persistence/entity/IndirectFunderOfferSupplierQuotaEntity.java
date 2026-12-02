@@ -37,7 +37,7 @@ public class IndirectFunderOfferSupplierQuotaEntity {
     @Column(name = "supplier_id")
     private Long supplierId;
 
-    @Column(name = "rate")
+    @Column(name = "rate", precision = 10, scale = 4)
     private BigDecimal rate;
 
     @Column(name = "quota", precision = 19, scale = 2)
