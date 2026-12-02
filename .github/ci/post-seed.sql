@@ -33,6 +33,14 @@ SELECT 7004, 999999999, 999999999, 0
 FROM DUAL
 WHERE NOT EXISTS (SELECT 1 FROM parametrization WHERE company_id = 7004);
 
+-- Fase 28d (A5b, fusión): cupo de empresa del proveedor 7008 (KARATE-PAYERD), como en _e2e-infra/seed/
+-- ms-registroempresa-neg.sql. procesarFactura lee el cupo de la empresa antes de los fondeadores: sin esta fila,
+-- sin-cupo-indirecto.feature recibe «EmpresaQuota no encontrada» en vez de SIN_CUPO_INDIRECTO.
+INSERT INTO parametrization (company_id, quota, current_quota, version)
+SELECT 7008, 999999999, 999999999, 0
+FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM parametrization WHERE company_id = 7008);
+
 -- ── Oferta indirecta 7360 (fondeador 7003 -> pagador 7004) -- portada de
 -- _e2e-infra/seed/ms-registroempresa-neg.sql, necesaria para
 -- consultar-supplier-quota.feature/recargar-supplier-quota.feature.
