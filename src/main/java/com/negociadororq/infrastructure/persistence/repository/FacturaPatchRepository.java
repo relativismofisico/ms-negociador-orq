@@ -228,4 +228,17 @@ public class FacturaPatchRepository {
         return mongoTemplate.findAndModify(exacta(ref), new Update().set("negociacionId", negociacionId),
                 FacturaDocument.class) != null;
     }
+
+    /**
+     * @param facturaId         id de la factura
+     * @param estadoNegociacion nuevo estado de negociación
+     */
+    public void actualizarEstadoNegociacionPorId(String facturaId, String estadoNegociacion) {
+        Query query = Query.query(Criteria.where("_id").is(facturaId));
+
+        Update update = new Update().set("estadoNegociacion", estadoNegociacion);
+
+        mongoTemplate.updateFirst(query, update, FacturaDocument.class);
+    }
+
 }

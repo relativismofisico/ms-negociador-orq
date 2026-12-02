@@ -87,4 +87,10 @@ public class FacturaPatchAdapter implements FacturaPatchOutputPort {
                     ResolutorFactura.FACTURA_NO_COINCIDE);
         }
     }
+
+    @Override
+    public void actualizarEstadoNegociacionPorId(String facturaId, String estadoNegociacion) {
+        repository.actualizarEstadoNegociacionPorId(facturaId, estadoNegociacion);
+    }
+
 }

@@ -103,4 +103,14 @@ public interface FacturaPatchOutputPort {
      *         factura coincide
      */
     void actualizarNegociacionIdPorCufe(ReferenciaFactura ref, String negociacionId);
+
+    /**
+     * Cambia solo el estado de negociación de la factura. Fase 28d (#53): la colección de facturas la escriben también
+     * ms-cargaFacturas-neg y ms-liquidador-neg con campos que este servicio no mapea (contacto, fecha de validación,
+     * marca eventosPendientes); un guardado del documento completo los borraría.
+     *
+     * @param facturaId         id de la factura
+     * @param estadoNegociacion nuevo estado de negociación, tal cual se guarda
+     */
+    void actualizarEstadoNegociacionPorId(String facturaId, String estadoNegociacion);
 }

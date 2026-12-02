@@ -144,7 +144,7 @@ public class EndosoDescuentoServiceImpl implements EndosoDescuentoService {
                 // Fase 28d (A3, decisión de John): una factura no vuelve sola a SIN_NEGOCIAR; queda VENCIDA y no se
                 // puede negociar otra vez (solo se negocia desde SIN_NEGOCIAR).
                 factura.setEstadoNegociacion(EstadoFactura.VENCIDA.name());
-                facturaPort.save(factura);
+                facturaPatchPort.actualizarEstadoNegociacionPorId(factura.getId(), EstadoFactura.VENCIDA.name());
                 facturasRechazadas.add(numeroFactura + " (vigencia del descuento vencida)");
                 continue;
             }

@@ -1642,6 +1642,28 @@ Alarma recomendada (CloudWatch, filtro de métrica): cualquier ocurrencia de `[A
 
 **Bloque de firma del PDF:** ahora tiene 11 líneas. Después de `OTP: <código completo>` se agregan `Referencia OTP: <otpId>` y `Validado el: <fecha>`, con `-` si el evento es del formato anterior. La posición se calcula para que la última línea quede a 20 pt del borde; con 9 líneas sería la misma posición de antes.
 
+## Colección `Facturas` compartida: solo actualizaciones parciales (Fase 28d)
+
+La colección `Facturas` la escriben cuatro servicios: `ms-cargaFacturas-neg` (la crea), este servicio,
+`ms-liquidador-neg` y `ms-consultasFacturas-neg`. Cada uno mapea solo los campos que usa. Carga guarda además el
+contacto de pagador y proveedor, la fecha de validación y la marca `eventosPendientes` / `eventosPendientesDesde`,
+de la que depende su reconciliador de eventos. El documento de este servicio no tiene esos campos, así que un
+`save()` del documento completo los borraba.
+
+Regla: este servicio **no guarda la factura completa**. Cambia sus estados con `FacturaPatchOutputPort`
+(`$set` de los campos que cambian):
+
+| Dónde | Antes | Ahora |
+|---|---|---|
+| Endoso rechazado por vigencia vencida (A3: queda VENCIDA) | `save` completo | `actualizarEstadoNegociacionPorId(id, "VENCIDA")` |
+| Proceso nocturno de vencimiento (A5) | `save` completo | `marcarVencidaSiCoincide` (compare-and-set por parche) |
+| Registro del endoso | — | `actualizarEstadoPorId(id, firma, negociación)` |
+
+`FacturaServiceImpl`, que cambiaba la firma con `save`/`saveAll`, ya no existe: la pila C la borró (código muerto).
+
+`ms-liquidador-neg` ya cambiaba la factura con un `updateFirst` condicional (NEGOCIADA → LIQUIDADA), así que no
+pisa la marca. La prueba `FacturasCamposDeCargaIntegracionSpec` (Mongo 7 real) reproduce el borrado anterior.
+
 ## Solicitud de OTP por (negociación, empresa, operador) y firma única por empresa (Fase 28d)
 
 `pending_otp` tiene una solicitud por **(idNegociacion, rutEmpresa, rutOperador)**. `rutOperador` es un campo propio, copiado de la solicitud.
