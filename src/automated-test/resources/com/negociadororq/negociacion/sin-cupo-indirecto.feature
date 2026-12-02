@@ -17,7 +17,7 @@ Feature: Fase 28d (punto 1.2, decisión de John) — SIN_CUPO_INDIRECTO con disp
         tipoOperacion: { tipo: 'FACTORING', clase: 'CON_RESPONSABILIDAD' },
         rutOperador: 'op-e2e-prov',
         facturas: [ { numeroFactura: 'FE-KARATE-SIN-CUPO-IND', cufe: 'CUFE-FE-KARATE-SIN-CUPO-IND',
-                      rutProveedor: 'KARATE-PAYERD', rutPagador: 'KARATE-DESTINO', valorFactura: 2000000.20,
+                      rutProveedor: 'KARATE-PAYERD', rutPagador: 'KARATE-DESTINO', valorFactura: '2000000.20',
                       fondeadores: [ { rutFondeador: 'KARATE-FUNDER', nombreFondeador: 'Karate Fondeador' } ] } ]
       }
       """
