@@ -4,7 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
@@ -313,6 +316,27 @@ class ConservacionCuposIT {
                 "rechazo");
         assertIguales(inicial, cupos());
         assertThat(correosA(e)).isEqualTo(1);
+    }
+
+    /**
+     * Portada de ReversionCuposIdempotenciaIT (c), que A2 sustituyó por este IT: una factura ya LIQUIDADA no se
+     * revierte por la liquidación fallida; los cupos descontados al crear quedan igual, la operación sigue en
+     * CUPOS_DESCONTADOS, la firma no se marca y no hay aviso ni plantilla A.
+     */
+    @Test
+    void factura_liquidada_conserva_cupos_y_firma_y_no_notifica() {
+        Escenario e = crear(Modo.FACTORING_DIRECTO);
+        Map<String, BigDecimal> tras = cupos();
+        e.factura.setEstadoNegociacion("LIQUIDADA");
+        e.factura.setEstadoFirma("CESION");
+
+        revertir(Camino.LIQUIDACION_FALLIDA, e);
+
+        assertIguales(tras, cupos());
+        assertThat(estado(e)).isEqualTo(ReversionExactaService.CUPOS_DESCONTADOS);
+        assertThat(correosA(e)).isZero();
+        verify(facturaPatchPort, never()).actualizarEstadoFirmaPorCufe(any(), any());
+        verify(notificacionService, never()).notificarLiquidacionFallida(any(), anyString(), anyString());
     }
 
     // ─── apoyo ─────────────────────────────────────────────────────────────────────────────────────────────────────
