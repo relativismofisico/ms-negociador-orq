@@ -106,4 +106,35 @@ class TasaConversionServiceImplSpec extends Specification {
         def ex = thrown(PeticionInvalidaException)
         ex.message.contains("menor a 100")
     }
+
+    @Unroll
+    def "D-20 (J-37): rechazo técnico a partir del 100 % mes anticipado, sin tope de negocio: #valor % MA -> rechazada"() {
+        when:
+        service.convertir(new BigDecimal(valor), "TASA_MES_ANTICIPADO")
+
+        then:
+        def ex = thrown(PeticionInvalidaException)
+        ex.message == "Una tasa mes anticipado debe ser menor a 100%"
+
+        where:
+        valor << ["100", "100.00", "100.01", "150"]
+    }
+
+    @Unroll
+    def "D-20 (J-37): por debajo del 100 % mes anticipado la conversión es válida (#valor % MA), sin otro tope"() {
+        when:
+        def r = service.convertir(new BigDecimal(valor), "TASA_MES_ANTICIPADO")
+
+        then:
+        r.tasaMesAnticipado == new BigDecimal(valor).setScale(4)
+        r.tasaMesVencido >= r.tasaMesAnticipado
+
+        where:
+        valor << ["99.99", "99.9999", "60", "0.01"]
+    }
+
+    def "D-20 (J-37): 99,99 % MA da MV = 0,9999 / 0,0001 = 999.900 % exacto"() {
+        expect:
+        service.convertir(new BigDecimal("99.99"), "TASA_MES_ANTICIPADO").tasaMesVencido == new BigDecimal("999900.0000")
+    }
 }

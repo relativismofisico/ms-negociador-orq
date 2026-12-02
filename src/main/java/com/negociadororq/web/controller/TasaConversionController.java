@@ -11,6 +11,7 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -56,7 +57,7 @@ public class TasaConversionController {
     })
     @PreAuthorize("@sec.tieneRol(authentication, 'conversion-tasa')")
     @PostMapping("/conversion")
-    public ResponseEntity<TasaConversionResponseDto> convertir(@RequestBody TasaConversionRequestDto request) {
+    public ResponseEntity<TasaConversionResponseDto> convertir(@Valid @RequestBody TasaConversionRequestDto request) {
         return ResponseEntity.ok(tasaConversionService.convertir(request.getValor(), request.getTipoTasa()));
     }
 }

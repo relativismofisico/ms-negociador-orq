@@ -2,6 +2,7 @@ package com.negociadororq.application.dto;
 
 import java.math.BigDecimal;
 
+import com.negociadororq.application.dto.validacion.TasaMaxDosDecimales;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -20,6 +21,7 @@ import lombok.NoArgsConstructor;
 public class TasaConversionRequestDto {
 
     @Schema(description = "Valor de la tasa a convertir, expresado como porcentaje", example = "2.1")
+    @TasaMaxDosDecimales
     private BigDecimal valor;
 
     @Schema(description = "Tipo de tasa en la que está expresado el valor", example = "TASA_MES_VENCIDO",
