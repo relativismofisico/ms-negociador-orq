@@ -63,7 +63,6 @@ db.negociacion.insertOne({
   fechaCreacion: new Date(Date.now() - 1 * 864e5) /* Fase 28d: relativa (antes 2026-08-20), como el seed del e2e */,
   fechaUltimaActualizacion: new Date(Date.now() - 1 * 864e5) /* Fase 28d: relativa */
 });
-
 // Fase 28d (C): tras C la negociación guarda el CUFE de cada factura (lo copia de la base al negociar); sin él, el
 // endoso, la OTP y la liquidación no la identifican ([FACTURA-SIN-CUFE]).
 db.negociacion.updateOne({ _id: NEG, "facturas.numeroFactura": NUM }, { $set: { "facturas.$.cufe": CUFE } });
@@ -77,6 +76,7 @@ db.pending_otp.insertOne({
   idNegociacion: "NEG-A1-HTTP", rutEmpresa: "KARATE-A1-EMP", rutOperador: "op-karate-a1", rolActor: "PAGADOR",
   estado: "PENDIENTE_OTP", respuestasOtp: 0, fechaActualizacion: new Date()
 });
+
 
 print("seed ms-negociador-orq: negociacion=" + db.negociacion.countDocuments({ _id: NEG })
   + " factura=" + db.Facturas.countDocuments({ _id: NUM })
