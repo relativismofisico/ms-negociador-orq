@@ -1,5 +1,6 @@
 package com.negociadororq.infrastructure.persistence.entity;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 import jakarta.persistence.CascadeType;
@@ -41,7 +42,7 @@ public class UserEntity {
     private String password;
 
     @Column(name = "create_time")
-    private String createTime;
+    private LocalDateTime createTime;
 
     @Column(name = "rol_user_IDE")
     private Long rolUserIde;

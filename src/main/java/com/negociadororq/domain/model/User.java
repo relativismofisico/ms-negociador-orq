@@ -1,5 +1,7 @@
 package com.negociadororq.domain.model;
 
+import java.time.LocalDateTime;
+
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Getter;
@@ -20,7 +22,7 @@ public class User {
     private Long ideUser;
     private String username;
     private String password;
-    private String createTime;
+    private LocalDateTime createTime;
     private Long rolUserIde;
     private Long companyIde;
     private Long stateUserId;
