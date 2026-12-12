@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS `user` (
   ide_user      BIGINT       NOT NULL AUTO_INCREMENT,
   username      VARCHAR(100) NOT NULL,
   password      VARCHAR(255) NOT NULL,
-  create_time   VARCHAR(50),
+  create_time   DATETIME(6),
   rol_user_IDE  BIGINT,
   company_ide   BIGINT,
   state_user_id BIGINT,
