@@ -40,12 +40,6 @@ public class FacturaPatchAdapter implements FacturaPatchOutputPort {
     }
 
     @Override
-    public void actualizarEstadosPorCufe(ReferenciaFactura ref, EstadoFirma estadoFirma,
-                                         EstadoNegociacion estadoNegociacion) {
-        exigirCoincidencia(repository.actualizarEstadosPorCufe(ref, estadoFirma, estadoNegociacion), ref);
-    }
-
-    @Override
     public boolean actualizarEstadosSiNoVencida(ReferenciaFactura ref, EstadoFirma estadoFirma,
                                                 EstadoNegociacion estadoNegociacion) {
         FacturaPatchRepository.Resultado r = repository.actualizarEstadosSiNoVencida(ref, estadoFirma, estadoNegociacion);
