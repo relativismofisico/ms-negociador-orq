@@ -13,7 +13,8 @@ import com.negociadororq.domain.model.ReferenciaFactura;
 public interface FacturaPatchOutputPort {
 
     /**
-     * Fase 28d (A5): como {@link #actualizarEstadosPorCufe}, pero una factura VENCIDA no se toca.
+     * Fase 28d (A5): actualiza estadoFirma y estadoNegociacion de la factura (sincronizados durante el ciclo de vida
+     * del endoso); una factura VENCIDA no se toca.
      *
      * @param ref               factura (CUFE y RUT de la negociación)
      * @param estadoFirma       nuevo estado de firma
@@ -81,17 +82,6 @@ public interface FacturaPatchOutputPort {
      *         factura coincide
      */
     void actualizarEstadoFirmaPorCufe(ReferenciaFactura ref, EstadoFirma estadoFirma);
-
-    /**
-     * Actualiza estadoFirma y estadoNegociacion de la factura (sincronizados durante el ciclo de vida del endoso).
-     *
-     * @param ref               factura
-     * @param estadoFirma       nuevo estado de firma
-     * @param estadoNegociacion nuevo estado de negociación
-     * @throws com.negociadororq.application.exception.ConflictoException {@code FACTURA_NO_COINCIDE} si ninguna
-     *         factura coincide
-     */
-    void actualizarEstadosPorCufe(ReferenciaFactura ref, EstadoFirma estadoFirma, EstadoNegociacion estadoNegociacion);
 
     /**
      * Deja registrado en la factura a qué negociación pertenece, para poder sub-agrupar facturas liquidadas por

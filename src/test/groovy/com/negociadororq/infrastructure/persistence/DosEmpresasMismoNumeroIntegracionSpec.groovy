@@ -105,7 +105,7 @@ class DosEmpresasMismoNumeroIntegracionSpec extends Specification {
         when: "A guarda la negociación y aprueba; B no hace nada todavía"
         def refA = new ReferenciaFactura("CUFE-A", "PROV-A", "PAG")
         patch.actualizarNegociacionIdPorCufe(refA, "neg-A")
-        patch.actualizarEstadosPorCufe(refA, EstadoFirma.CESION, EstadoNegociacion.APROBADA)
+        patch.actualizarEstadosSiNoVencida(refA, EstadoFirma.CESION, EstadoNegociacion.APROBADA)
 
         then: "solo la de A cambió"
         doc("a").negociacionId == "neg-A" && doc("a").estadoFirma == "CESION"
@@ -144,7 +144,7 @@ class DosEmpresasMismoNumeroIntegracionSpec extends Specification {
         where:
         metodo                     | accion
         "actualizarEstadoFirma"    | { ReferenciaFactura r -> patch.actualizarEstadoFirmaPorCufe(r, EstadoFirma.RECHAZADA) }
-        "actualizarEstados"        | { ReferenciaFactura r -> patch.actualizarEstadosPorCufe(r, EstadoFirma.CESION, EstadoNegociacion.APROBADA) }
+        "actualizarEstadosSiNoVencida" | { ReferenciaFactura r -> patch.actualizarEstadosSiNoVencida(r, EstadoFirma.CESION, EstadoNegociacion.APROBADA) }
         "actualizarNegociacionId"  | { ReferenciaFactura r -> patch.actualizarNegociacionIdPorCufe(r, "neg-X") }
     }
 

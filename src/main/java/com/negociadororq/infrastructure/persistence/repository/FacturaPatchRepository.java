@@ -120,22 +120,8 @@ public class FacturaPatchRepository {
     }
 
     /**
-     * @param ref               factura (CUFE y RUT de la negociación)
-     * @param estadoFirma       nuevo estado de firma
-     * @param estadoNegociacion nuevo estado de negociación, traducido al vocabulario de Factura
-     * @return {@code true} si una factura coincidió y se actualizó
-     */
-    public boolean actualizarEstadosPorCufe(ReferenciaFactura ref, EstadoFirma estadoFirma,
-                                            EstadoNegociacion estadoNegociacion) {
-        Update update = new Update()
-                .set("estadoFirma", estadoFirma.name())
-                .set("estadoNegociacion", estadoFacturaMapper.aEstadoFactura(estadoNegociacion).name())
-                .set("fechaUltimaActualizacion", LocalDateTime.now());
-        return mongoTemplate.findAndModify(exacta(ref), update, FacturaDocument.class) != null;
-    }
-
-    /**
-     * Fase 28d (A5): como {@link #actualizarEstadosPorCufe}, pero sin tocar una factura VENCIDA.
+     * Fase 28d (A5): actualiza estadoFirma y estadoNegociacion (traducido al vocabulario de Factura), sin tocar una
+     * factura VENCIDA.
      *
      * @param ref               factura (CUFE y RUT de la negociación)
      * @param estadoFirma       nuevo estado de firma
