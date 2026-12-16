@@ -678,7 +678,7 @@ class ConservacionCuposIT {
             Map<String, BigDecimal> inicial = cupos();
             Escenario e = crear(modo);
             Map<String, BigDecimal> trasCrear = cupos();
-            m.guardar(e, "ENDOSADA", "EN_REVISION", 2);
+            m.guardar(e, "NEGOCIADA", "EN_REVISION", 2);
 
             ReversionExactaService seCae = spy(exacta);
             doThrow(new IllegalStateException("caída a mitad de la corrida")).doCallRealMethod().when(seCae)

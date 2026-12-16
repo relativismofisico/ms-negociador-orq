@@ -23,7 +23,7 @@ import com.negociadororq.domain.model.TipoOperacionPendiente;
  * <p>Una factura cuyo vencimiento está a {@value #DIAS_LIMITE_VENCIMIENTO} días o menos se marca VENCIDA solo si aún
  * está antes de la liquidación:</p>
  * <ul>
- *   <li>filas 1 a 4 (negociación en curso con firmas pendientes: NEGOCIADA o ENDOSADA, o SIN_NEGOCIAR con negociación y
+ *   <li>filas 1 a 4 (negociación en curso con firmas pendientes: NEGOCIADA, o SIN_NEGOCIAR con negociación y
  *       firma EN_REVISION/EN_APROBACION): VENCIDA y reversión exacta de los cupos, una sola vez por negociacion|cufe,
  *       con la plantilla A (el vencimiento no tiene otro correo);</li>
  *   <li>fila 5 (CARGADA o SIN_NEGOCIAR sin negociación viva): VENCIDA, sin cupos que devolver;</li>
@@ -42,7 +42,7 @@ public class FacturaVencimientoService {
     public static final long DIAS_LIMITE_VENCIMIENTO = 10;
     /** Estados que trae la consulta (los demás son terminales o no son de este job). */
     public static final List<String> ESTADOS_CANDIDATOS = List.of(EstadoFactura.CARGADA.name(),
-            EstadoFactura.SIN_NEGOCIAR.name(), EstadoFactura.NEGOCIADA.name(), "ENDOSADA");
+            EstadoFactura.SIN_NEGOCIAR.name(), EstadoFactura.NEGOCIADA.name());
 
     private static final Logger LOG = Logger.getLogger(FacturaVencimientoService.class.getName());
     private static final Set<String> FIRMAS_PROTEGIDAS = Set.of(EstadoFirma.CESION.name(),
@@ -180,7 +180,7 @@ public class FacturaVencimientoService {
             return Decision.NO_TOCAR;
         }
         boolean conNegociacion = f.getNegociacionId() != null;
-        if (EstadoFactura.NEGOCIADA.name().equals(estado) || "ENDOSADA".equals(estado)) {
+        if (EstadoFactura.NEGOCIADA.name().equals(estado)) {
             return revertirSi(conNegociacion);
         }
         if (EstadoFactura.SIN_NEGOCIAR.name().equals(estado)) {

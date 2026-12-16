@@ -116,7 +116,7 @@ class FacturasCamposDeCargaIntegracionSpec extends Specification {
         leer("FC-1").getBoolean("eventosPendientes")
     }
 
-    def "el registro del endoso cambia firma y negociación por parche y conserva los campos de carga"() {
+    def "el registro del endoso cambia la firma por parche, deja NEGOCIADA (L-34) y conserva los campos de carga"() {
         given:
         def id = facturaDeCarga("FC-2", "NEGOCIADA", LocalDate.of(2027, 1, 30))
 
@@ -124,6 +124,8 @@ class FacturasCamposDeCargaIntegracionSpec extends Specification {
         parches.actualizarEstadoPorId(id, EstadoFirma.EN_REVISION, EstadoNegociacion.ENDOSADA)
 
         then:
+        leer("FC-2").getString("estadoNegociacion") == "NEGOCIADA"
+        leer("FC-2").getString("estadoFirma") == "EN_REVISION"
         camposPerdidos("FC-2") == []
         leer("FC-2").getBoolean("eventosPendientes")
     }

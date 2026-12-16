@@ -63,14 +63,16 @@ public class FacturaPatchRepository {
      * @param estadoNegociacion nuevo estado de negociación
      */
     public void actualizarEstadoPorId(String facturaId, EstadoFirma estadoFirma, EstadoNegociacion estadoNegociacion) {
-        // Fase 28d (A5): una factura VENCIDA no vuelve a ENDOSADA.
+        // Fase 28d (A5): una factura VENCIDA no vuelve a la negociación.
+        // L-34: el estado se traduce al vocabulario de Factura (ENDOSADA se guarda NEGOCIADA, igual que la aprobación
+        // parcial); el avance del endoso lo dice la firma (EN_REVISION).
         Query query = Query.query(
                 Criteria.where("_id").is(facturaId).and(CAMPO_ESTADO).ne(VENCIDA)
         );
 
         Update update = new Update()
                 .set("estadoFirma", estadoFirma)
-                .set("estadoNegociacion", estadoNegociacion.name())
+                .set("estadoNegociacion", estadoFacturaMapper.aEstadoFactura(estadoNegociacion).name())
                 .set("estadoCreacionEndoso", true)
                 .currentDate("fechaActualizacion");
 
