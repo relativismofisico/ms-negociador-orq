@@ -170,7 +170,7 @@ public class ProcesarFacturaNegociacionServiceImpl implements ProcesarFacturaNeg
         // FONDEADORES
         // ==========================================
 
-        List<FondeadorAsignacion> fondeadores = obtenerFondeadores(request, reqFact);
+        List<FondeadorAsignacion> fondeadores = fondeadoresDe(request, reqFact);
 
         validarFondeadores(request, factura, fondeadores, valorFactura, cupoIndirecto);
 
@@ -263,7 +263,15 @@ public class ProcesarFacturaNegociacionServiceImpl implements ProcesarFacturaNeg
         }
     }
 
-    private List<FondeadorAsignacion> obtenerFondeadores(
+    /**
+     * Fondeadores de una factura de la solicitud: los suyos o, si no trae, los globales. La guarda del bloque MN
+     * ({@code NegociacionFactoringComfirmingServiceImpl}) usa esta misma regla para exigir exactamente uno.
+     *
+     * @param request solicitud de negociación
+     * @param reqFact factura de la solicitud
+     * @return los fondeadores que se validan y se descuentan para esa factura
+     */
+    static List<FondeadorAsignacion> fondeadoresDe(
             NegociacionRequestDto request,
             FacturaNegociada reqFact
     ) {
@@ -456,7 +464,7 @@ public class ProcesarFacturaNegociacionServiceImpl implements ProcesarFacturaNeg
             Factura factura = facturasBd.get(i);
             BigDecimal valor = Optional.ofNullable(factura.getValorNetoFactura())
                     .or(() -> Optional.ofNullable(factura.getValorFactura())).orElse(BigDecimal.ZERO);
-            for (FondeadorAsignacion fon : obtenerFondeadores(request, request.getFacturas().get(i))) {
+            for (FondeadorAsignacion fon : fondeadoresDe(request, request.getFacturas().get(i))) {
                 trioIndirecto(fon, factura).ifPresent(t -> ofertaIndirecta(t.funderId(), t.payerId())
                         .ifPresent(oferta -> ctx.sumar(t.clave(), valor, disponibleIndirecto(oferta, t.supplierId()))));
             }
