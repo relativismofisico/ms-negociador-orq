@@ -70,7 +70,7 @@ class FacturaVencimientoServiceSpec extends Specification {
         fila | estado         | firma
         1    | "NEGOCIADA"    | "SIN_CESION"
         1    | "NEGOCIADA"    | "SIN_DESCUENTO"
-        2    | "ENDOSADA"     | "EN_REVISION"
+        2    | "NEGOCIADA"    | "EN_REVISION"
         3    | "NEGOCIADA"    | "EN_APROBACION"
         4    | "SIN_NEGOCIAR" | "EN_REVISION"
         4    | "SIN_NEGOCIAR" | "EN_APROBACION"
@@ -250,6 +250,6 @@ class FacturaVencimientoServiceSpec extends Specification {
 
         then:
         1 * facturaPort.findCandidatasVencimiento(LocalDate.of(2026, 12, 1),
-                ["CARGADA", "SIN_NEGOCIAR", "NEGOCIADA", "ENDOSADA"]) >> []
+                ["CARGADA", "SIN_NEGOCIAR", "NEGOCIADA"]) >> []
     }
 }

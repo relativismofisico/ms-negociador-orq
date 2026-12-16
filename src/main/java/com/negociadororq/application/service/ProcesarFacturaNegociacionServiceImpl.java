@@ -60,7 +60,6 @@ public class ProcesarFacturaNegociacionServiceImpl implements ProcesarFacturaNeg
     public static final String FACTURA_CON_NEGOCIACION_VIVA = "FACTURA_CON_NEGOCIACION_VIVA";
     /** Fase 28d (modelo de cupos): la empresa no tiene disponible para la factura. */
     public static final String SIN_CUPO_EMPRESA = "SIN_CUPO_EMPRESA";
-    private static final java.util.Set<String> ESTADOS_CON_NEGOCIACION_VIVA = java.util.Set.of("NEGOCIADA", "ENDOSADA");
 
     private final FacturaOutputPort facturaPort;
     private final CupoConsumidorService cupoConsumidorService;
@@ -231,10 +230,10 @@ public class ProcesarFacturaNegociacionServiceImpl implements ProcesarFacturaNeg
      * La factura solo se negocia desde SIN_NEGOCIAR y sin otra negociación viva (Fase 28d, A5b).
      */
     private void exigirNegociable(Factura factura) {
-        // Fase 28d (A5b): NEGOCIADA o ENDOSADA es una negociación viva (invariante: una factura con negociación viva nunca
+        // Fase 28d (A5b): NEGOCIADA es una negociación viva (invariante: una factura con negociación viva nunca
         // está SIN_NEGOCIAR); el cliente recibe el código propio. Los demás estados (VENCIDA, RECHAZADA, LIQUIDADA...)
         // siguen como "no negociable".
-        if (ESTADOS_CON_NEGOCIACION_VIVA.contains(factura.getEstadoNegociacion())) {
+        if ("NEGOCIADA".equals(factura.getEstadoNegociacion())) {
             throw new ReglaDeNegocioException(FACTURA_CON_NEGOCIACION_VIVA + ": la factura ya tiene una negociación en "
                     + "curso. Factura no negociable estado=" + factura.getEstadoNegociacion(), FACTURA_CON_NEGOCIACION_VIVA);
         }

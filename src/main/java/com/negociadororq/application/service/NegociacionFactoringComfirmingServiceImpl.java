@@ -531,7 +531,7 @@ public class NegociacionFactoringComfirmingServiceImpl implements NegociacionFac
     }
 
     /**
-     * Si la factura ya tiene una negociación viva: la factura NEGOCIADA o ENDOSADA, o una creación viva registrada para su
+     * Si la factura ya tiene una negociación viva: la factura NEGOCIADA, o una creación viva registrada para su
      * CUFE. Se reintenta unas veces con una espera corta: la otra creación puede estar confirmando su transacción.
      */
     private boolean negociacionVivaDe(String cufe) {
@@ -540,7 +540,7 @@ public class NegociacionFactoringComfirmingServiceImpl implements NegociacionFac
         }
         for (int intento = 0; intento < INTENTOS_VERIFICACION_VIVA; intento++) {
             boolean estadoVivo = facturaPort.findByCufe(cufe)
-                    .map(f -> "NEGOCIADA".equals(f.getEstadoNegociacion()) || "ENDOSADA".equals(f.getEstadoNegociacion()))
+                    .map(f -> "NEGOCIADA".equals(f.getEstadoNegociacion()))
                     .orElse(false);
             if (estadoVivo || operaciones.existeCreacionViva(cufe)) {
                 return true;

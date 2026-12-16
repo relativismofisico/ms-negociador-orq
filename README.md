@@ -782,7 +782,7 @@ Los cupos se descuentan únicamente cuando todos los niveles son válidos.
 - En operaciones **FACTORING**: solo el **proveedor** puede registrar el endoso.
 - En operaciones **CONFIRMING**: solo el **pagador** puede registrar el endoso.
 - Una factura no puede tener más de un endoso activo (sin estado `RECHAZADO`).
-- Las facturas endosadas cambian a estado `EN_REVISION`.
+- Las facturas endosadas cambian su firma a `EN_REVISION` y siguen `NEGOCIADA` (L-34; ver `docs/estados-y-firmas.md`).
 - Se genera un documento HTML formal del endoso para su posterior firma digital.
 - El resultado puede ser parcial: algunas facturas endosadas y otras rechazadas en la misma solicitud.
 
@@ -1868,7 +1868,7 @@ cuando la causa está resuelta; ver "Runbook: eventos fallidos del outbox".
 
 | Fila | Estado + firma | Qué hace |
 |---|---|---|
-| 1 a 4 | NEGOCIADA o ENDOSADA con firma SIN_CESION, SIN_DESCUENTO, EN_REVISION o EN_APROBACION; o SIN_NEGOCIAR con negociación y firma EN_REVISION o EN_APROBACION | VENCIDA y reversión exacta de los cupos, una vez por negociacion\|cufe, incluido el cupo del operador. Sale la plantilla A, porque el vencimiento no tiene otro correo |
+| 1 a 4 | NEGOCIADA con firma SIN_CESION, SIN_DESCUENTO, EN_REVISION o EN_APROBACION; o SIN_NEGOCIAR con negociación y firma EN_REVISION o EN_APROBACION | VENCIDA y reversión exacta de los cupos, una vez por negociacion\|cufe, incluido el cupo del operador. Sale la plantilla A, porque el vencimiento no tiene otro correo |
 | 5 | CARGADA, o SIN_NEGOCIAR sin negociación viva | VENCIDA, sin cupos que devolver |
 | 6 | firma final (CESION, DESCUENTO, APROBACION) o seguimiento de liquidación registrado | no la toca: decide el seguimiento de A4 |
 | 7 a 11 | LIQUIDADA (con o sin giro), RECHAZADA, firma RECHAZADA (A4 cancelada), VENCIDA, BLOQUEADA, VENDIDA, INEXISTENTE | no la toca |
@@ -1899,7 +1899,7 @@ Invariante aprobada por John: una factura con una negociación viva nunca está 
   - Si no, 409 con `CUPO_CONCURRENCIA_REINTENTAR`.
   - En los dos casos se aborta la creación y se devuelve exacto lo descontado de las facturas anteriores de la solicitud, sin plantilla A. Antes esa factura quedaba rechazada con "cupo modificado" y las demás seguían.
 - **Verificación previa por registro**, antes de descontar cupos: si ya hay una creación viva (CUPOS_DESCONTADOS o COMPLETADA) para ese CUFE, la factura se rechaza con el mismo código.
-  - Una factura NEGOCIADA o ENDOSADA también se rechaza con ese código; los demás estados siguen como "no negociable".
+  - Una factura NEGOCIADA también se rechaza con ese código (desde L-34 el endoso ya no escribe ENDOSADA); los demás estados siguen como "no negociable".
 - **Cupo del operador.** Se descuenta y se devuelve en una sola sentencia SQL: el descuento solo si alcanza; la devolución suma, y en `revertirCupoUsuario` se limita a cero.
   - Antes se leía y se escribía por separado, y dos operaciones concurrentes del mismo operador perdían actualizaciones.
 - **Diagnóstico.** `db/manual/mongo_28d_a5b_diagnostico_factura_negociacion_viva.js`, solo lectura: lista las facturas SIN_NEGOCIAR con negociación, para cruzarlas con `operacion_pendiente`. Se ejecuta cuando existan QA o producción.
