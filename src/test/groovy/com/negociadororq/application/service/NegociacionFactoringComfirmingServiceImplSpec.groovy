@@ -541,6 +541,79 @@ class NegociacionFactoringComfirmingServiceImplSpec extends Specification {
         0 * procesarFacturaNegociacionService.procesarFactura(_, _, _, _)
     }
 
+    // ─── Bloque MN (transitoria hasta D-21): exactamente un fondeador por factura ─────────────────────
+
+    static FondeadorAsignacion fondeador(String rut) {
+        FondeadorAsignacion.builder().rutFondeador(rut).nombreFondeador("F " + rut).build()
+    }
+
+    /** Solicitud de una factura con los fondeadores dados (de la factura y globales), en la base con sus contrapartes. */
+    NegociacionRequestDto solicitudConFondeadores(String tipo, List<FondeadorAsignacion> deLaFactura,
+                                                  List<FondeadorAsignacion> globales) {
+        boolean factoring = tipo == "FACTORING"
+        def fn = buildFn("FE-MN-1", "PROV-001", "PAG-001")
+        fn.fondeadores = deLaFactura
+        userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
+        facturasEnBd([fn])
+        def request = buildRequest(tipo, factoring ? "PROV-001" : "PAG-001", "OP-001",
+                factoring ? "PROVEEDOR" : "PAGADOR", [fn])
+        request.fondeadoresGlobales = globales
+        request
+    }
+
+    def "MN #tipo: una factura con #caso fondeadores se rechaza entera con 400 UN_FONDEADOR_POR_FACTURA, sin tocar cupos"() {
+        given:
+        def request = solicitudConFondeadores(tipo, deLaFactura, globales)
+
+        when:
+        service.crearNegociacion(request)
+
+        then:
+        def ex = thrown(PeticionInvalidaException)
+        ex.codigo == NegociacionFactoringComfirmingServiceImpl.UN_FONDEADOR_POR_FACTURA
+        ex.message.contains("exactamente un fondeador")
+        ex.message.contains("FE-MN-1 trae " + cantidad)
+        0 * procesarFacturaNegociacionService.procesarFactura(_, _, _, _)
+        0 * procesarFacturaNegociacionService.prepararCupoIndirecto(_, _)
+        0 * negociacionPort.save(_)
+
+        where:
+        tipo         | caso              | deLaFactura                              | globales                                 || cantidad
+        "FACTORING"  | "cero"            | []                                       | null                                     || 0
+        "FACTORING"  | "dos"             | [fondeador("F-A"), fondeador("F-B")]     | null                                     || 2
+        "FACTORING"  | "repetido"        | [fondeador("F-A"), fondeador("F-A")]     | null                                     || 2
+        "FACTORING"  | "dos globales"    | []                                       | [fondeador("F-A"), fondeador("F-B")]     || 2
+        "CONFIRMING" | "cero"            | null                                     | []                                       || 0
+        "CONFIRMING" | "dos"             | [fondeador("F-A"), fondeador("F-B")]     | null                                     || 2
+        "CONFIRMING" | "repetido"        | [fondeador("F-A"), fondeador("F-A")]     | null                                     || 2
+        "CONFIRMING" | "dos globales"    | null                                     | [fondeador("F-A"), fondeador("F-B")]     || 2
+    }
+
+    def "MN #tipo: exactamente un fondeador (#caso) pasa la guarda y la negociación se crea"() {
+        given:
+        def request = solicitudConFondeadores(tipo, deLaFactura, globales)
+        procesarFacturaNegociacionService.procesarFactura(_, _, _, _) >> { args ->
+            FacturaNegociada f = args[1]
+            f.cufe = "CUFE-" + f.numeroFactura
+            f
+        }
+
+        when:
+        def resultado = service.crearNegociacion(request)
+
+        then:
+        resultado.estado == EstadoNegociacion.PENDIENTE.name()
+        resultado.facturas.size() == 1
+
+        where:
+        tipo         | caso                                  | deLaFactura          | globales
+        "FACTORING"  | "de la factura"                       | [fondeador("F-A")]   | null
+        "FACTORING"  | "global"                              | []                   | [fondeador("F-A")]
+        "FACTORING"  | "de la factura, aunque haya 2 globales" | [fondeador("F-A")] | [fondeador("F-B"), fondeador("F-C")]
+        "CONFIRMING" | "de la factura"                       | [fondeador("F-A")]   | null
+        "CONFIRMING" | "global"                              | null                 | [fondeador("F-A")]
+    }
+
     // ─── totalNegociado ───────────────────────────────────────────────────────
 
     def "crearNegociacion calcula totalNegociado correctamente"() {
@@ -591,18 +664,22 @@ class NegociacionFactoringComfirmingServiceImplSpec extends Specification {
         given:
         def fn1 = buildFn("FECI014", "PROV-001", "PAG-001")
         fn1.fondeadores = [FondeadorAsignacion.builder().rutFondeador("FOND-A").build()]
+        // Bloque MN: un fondeador por factura (antes una factura traía dos); FOND-A se repite en otra factura.
         def fn2 = buildFn("FECI015", "PROV-001", "PAG-001")
-        fn2.fondeadores = [FondeadorAsignacion.builder().rutFondeador("FOND-A").build(),
-                           FondeadorAsignacion.builder().rutFondeador("FOND-B").build()]
+        fn2.fondeadores = [FondeadorAsignacion.builder().rutFondeador("FOND-B").build()]
+        def fn3 = buildFn("FECI015B", "PROV-001", "PAG-001")
+        fn3.fondeadores = [FondeadorAsignacion.builder().rutFondeador("FOND-A").build()]
 
         userPort.findByUsername("OP-001") >> Optional.of(User.builder().ideUser(1L).build())
         facturaPort.findAllByNumeroFactura("FECI014") >> listaDe(buildFactura("FECI014", "PROV-001", "PAG-001"))
         facturaPort.findAllByNumeroFactura("FECI015") >> listaDe(buildFactura("FECI015", "PROV-001", "PAG-001"))
+        facturaPort.findAllByNumeroFactura("FECI015B") >> listaDe(buildFactura("FECI015B", "PROV-001", "PAG-001"))
 
         procesarFacturaNegociacionService.procesarFactura(_, fn1, _, _) >> fn1
         procesarFacturaNegociacionService.procesarFactura(_, fn2, _, _) >> fn2
+        procesarFacturaNegociacionService.procesarFactura(_, fn3, _, _) >> fn3
 
-        def request = buildRequest("FACTORING", "PROV-001", "OP-001", "PROVEEDOR", [fn1, fn2])
+        def request = buildRequest("FACTORING", "PROV-001", "OP-001", "PROVEEDOR", [fn1, fn2, fn3])
 
         when:
         def resultado = service.crearNegociacion(request)

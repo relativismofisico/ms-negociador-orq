@@ -78,6 +78,8 @@ public class NegociacionFactoringComfirmingServiceImpl implements NegociacionFac
 
     /** Fase 28d (A5b): otra operación modificó el cupo a la vez y la factura no tiene otra negociación viva. */
     public static final String CUPO_CONCURRENCIA_REINTENTAR = "CUPO_CONCURRENCIA_REINTENTAR";
+    /** Bloque MN (transitoria hasta D-21): la factura no trae exactamente un fondeador. */
+    public static final String UN_FONDEADOR_POR_FACTURA = "UN_FONDEADOR_POR_FACTURA";
     /** Códigos del bloqueo optimista del cupo de la empresa y del fondeador (ProcesarFacturaNegociacionServiceImpl). */
     static final java.util.Set<String> CODIGOS_CONCURRENCIA_CUPO =
             java.util.Set.of("CUPO_EMPRESA_CONCURRENCIA", "CUPO_FONDEADOR_CONCURRENCIA",
@@ -109,8 +111,6 @@ public class NegociacionFactoringComfirmingServiceImpl implements NegociacionFac
      */
     @Override
     public NegociacionResponseDto crearNegociacion(NegociacionRequestDto request) {
-
-
         List<String> errores = new ArrayList<>();
         List<FacturaNegociada> facturasAceptadas = new ArrayList<>();
         List<String> facturasRechazadas = new ArrayList<>();
@@ -141,6 +141,8 @@ public class NegociacionFactoringComfirmingServiceImpl implements NegociacionFac
         Set<String> contrapartes = contrapartesDesdeBd(request, facturasBd);
         validarOperacionHabilitada(request, contrapartes);
         validarUnicaContraparte(request, contrapartes);
+        // Bloque MN (transitoria hasta D-21): exactamente un fondeador por factura, antes de reservar cupos.
+        validarUnFondeadorPorFactura(request);
         // Fase 28d (validación acumulada del cupo indirecto): suma y disponible inicial de cada trío, antes de la primera
         // factura. Las facturas se procesan después en el orden de la petición (el orden decide qué entra).
         ContextoCupoIndirecto contextoIndirecto = Optional.ofNullable(
@@ -339,6 +341,25 @@ public class NegociacionFactoringComfirmingServiceImpl implements NegociacionFac
                             + String.join(", ", contrapartes) + ". Negocie cada " + tipoContraparte
                             + " por separado.",
                     "MULTIPLES_CONTRAPARTES");
+        }
+    }
+
+    /**
+     * Bloque MN (decisión de John, 2026-12-15; transitoria hasta D-21, varios fondeadores con porcentaje): cada factura
+     * debe tener EXACTAMENTE un fondeador. Cero o más de uno rechazan la solicitud entera, antes de reservar cupos, con
+     * 400 {@value #UN_FONDEADOR_POR_FACTURA}. Usa la misma resolución que el descuento de cupos
+     * ({@link ProcesarFacturaNegociacionServiceImpl#fondeadoresDe}): la lista de la factura o, si está vacía, la global.
+     * Hoy el endoso, el documento, la tasa, las instrucciones y los correos solo usan el primer fondeador, y una factura
+     * sin fondeador rompe el endoso.
+     */
+    private static void validarUnFondeadorPorFactura(NegociacionRequestDto request) {
+        for (FacturaNegociada fn : request.getFacturas()) {
+            int cantidad = ProcesarFacturaNegociacionServiceImpl.fondeadoresDe(request, fn).size();
+            if (cantidad != 1) {
+                throw new PeticionInvalidaException("Cada factura debe tener exactamente un fondeador: hoy no se puede "
+                        + "negociar una factura sin fondeador ni repartirla entre varios. La factura "
+                        + fn.getNumeroFactura() + " trae " + cantidad + ".", UN_FONDEADOR_POR_FACTURA);
+            }
         }
     }
 

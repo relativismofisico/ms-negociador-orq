@@ -88,3 +88,12 @@ CARGADA + SIN_FIRMA                                  (carga)
 
 «Negociada sin solicitar» es solo el par NEGOCIADA con SIN_CESION o SIN_DESCUENTO (`GET /sin-cesion` de
 ms-consultasFacturas-neg, `ConsultaFacturaController.java:242`).
+
+## Un fondeador por factura (regla transitoria, bloque MN)
+
+Hasta que se implemente D-21 (varios fondeadores por factura, con porcentaje, y aprobación de todos), cada factura de
+`POST /negociar/factura` debe traer **exactamente un** fondeador: el de su lista `fondeadores` o, si viene vacía, el
+de `fondeadoresGlobales` (la misma regla que usa el descuento de cupos, `ProcesarFacturaNegociacionServiceImpl
+.fondeadoresDe`). Cero o más de uno rechazan la solicitud entera con 400 `UN_FONDEADOR_POR_FACTURA`, antes de reservar
+cupos (`NegociacionFactoringComfirmingServiceImpl.validarUnFondeadorPorFactura`). El front de operador ya manda
+siempre uno; la guarda protege a los demás clientes de la API.

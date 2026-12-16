@@ -532,6 +532,7 @@ O genere un token manualmente con el secreto del ambiente:
 |---|---|
 | 201 | Negociación creada exitosamente |
 | 400 | Cuerpo de la petición malformado o JSON inválido |
+| 400 `UN_FONDEADOR_POR_FACTURA` | Una factura trae cero o más de un fondeador (regla transitoria hasta D-21, ver abajo) |
 | 401 | Token JWT ausente, expirado o con firma inválida |
 | 403 | El rol del token no está autorizado para este endpoint |
 | 404 | Operador o factura no encontrada |
@@ -752,6 +753,12 @@ Validando OTP...
 ### Negociaciones
 
 - Una negociación requiere al menos una factura negociable.
+- **Exactamente un fondeador por factura** (bloque MN, decisión de John del 2026-12-15; regla **transitoria** hasta
+  D-21, varios fondeadores con porcentaje que deben aprobar todos). Se cuenta la lista `fondeadores` de la factura o,
+  si viene vacía, `fondeadoresGlobales`. Cero o más de uno (aunque sea el mismo repetido) rechazan la solicitud
+  **entera** con 400 `UN_FONDEADOR_POR_FACTURA`, antes de reservar cupos. Motivo: hoy el endoso, su documento, la
+  tasa del liquidador, las instrucciones de pago y los correos usan solo el primer fondeador, y sin fondeador el
+  endoso falla. Ver `docs/estados-y-firmas.md`.
 - El operador debe existir en el sistema (`users` MySQL) antes de crear la negociación.
 - El proceso de cada factura es **independiente**: el fallo de una factura no bloquea las demás.
 - Las facturas rechazadas se reportan en el campo `errores` de la respuesta sin lanzar excepción.
