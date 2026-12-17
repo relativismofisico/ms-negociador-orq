@@ -1961,3 +1961,23 @@ FACTORING indirecto: el proveedor no tiene asignación directa con el fondeador 
 - Los documentos viejos, con el monto como texto, se siguen leyendo.
 - **No sumar, ordenar ni comparar dinero como texto** en consultas o agregaciones Mongo.
 - Los seeds (`.github/ci/*.mongo.js` y los del e2e) usan `NumberDecimal("…")`.
+
+## Revocación de sesiones (S-12, negociador)
+
+Adopción del diseño D+ (J-17, J-18, J-20, J-21) con ms-commons-util 0.7.0. Requiere ms-security-util con S-12
+paso 1 (claim `uid`).
+
+- **Dónde se aplica:** `DatosSesionJwtFilter` va justo después de `BearerTokenAuthenticationFilter`. Deja en la
+  petición el `iat` y el `uid` del JWT que ya validó `JjwtDecoder`, y `RevocacionSesionFilter` (commons) aplica el
+  corte. Todo JWT que acepta este servicio es de usuario; las cuentas de servicio (Basic) no se revisan.
+- **Respuesta:** un token sin `uid` (J-18), o emitido hasta el corte del usuario, recibe 401. El cuerpo tiene la forma
+  de `SecurityErrorResponse` (`codigo`, `mensaje`) más las claves del contrato común (`code`, `message`):
+  `SESION_REVOCADA` y «Tu sesión fue cerrada. Vuelve a iniciar sesión.». Con Redis caído antes de la primera
+  sincronización, las escrituras reciben 503 `REVOCACION_SIN_SINCRONIZAR` (J-20).
+- **Fuente de los cortes:** copia local alimentada por la difusión de `seguridad.sesion-revocada` (sin grupo de
+  consumidores), el GET a Redis de cada token con timeout de 100 ms (J-21) y la reconciliación desde Redis o, con
+  Redis caído, desde `user.revocado_hasta_ms`.
+- **Variables:** `REVOCACION_ENABLED` (true), `REVOCACION_TOPIC`, `REVOCACION_VIDA_MAXIMA` (25h),
+  `REVOCACION_MENSAJE_SESION_REVOCADA` (por defecto, el texto del plan), `REVOCACION_REDIS_TIMEOUT` (100ms) y
+  `REVOCACION_RESPALDO_JDBC_ENABLED` (true).
+- **Despliegue:** en la misma ventana que security paso 1. Si no, se rechazan los tokens viejos, que no traen `uid`.

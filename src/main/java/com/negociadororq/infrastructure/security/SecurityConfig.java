@@ -3,11 +3,14 @@ package com.negociadororq.infrastructure.security;
 import java.util.Arrays;
 import java.util.List;
 
+import com.factoring.commons.revocacion.RevocacionSesionFilter;
+import com.factoring.commons.revocacion.RevocacionSesiones;
 import com.factoring.commons.web.RateLimitFilter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.negociadororq.application.service.LoginLockoutService;
 import com.negociadororq.infrastructure.persistence.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ApplicationEventPublisher;
@@ -59,9 +62,13 @@ public class SecurityConfig {
     private final CustomAuthenticationEntryPoint authenticationEntryPoint;
     private final CustomAccessDeniedHandler accessDeniedHandler;
     private final RateLimitFilter rateLimitFilter;
+    /** S-12: revocación de sesiones de ms-commons-util 0.7.0 (si revocacion.enabled=false no hay bean). */
+    private final ObjectProvider<RevocacionSesiones> revocacionSesiones;
 
     @Bean
-    public SecurityFilterChain filterChain(HttpSecurity http, JwtDecoder jwtDecoder) throws Exception {
+    public SecurityFilterChain filterChain(HttpSecurity http, JwtDecoder jwtDecoder, ObjectMapper objectMapper,
+            @Value("${revocacion.mensaje-sesion-revocada:" + RevocacionErrorWriter.MENSAJE_SESION_REVOCADA + "}")
+            String mensajeSesionRevocada) throws Exception {
         http
             // Sin estado — JWT es el único mecanismo de sesión
             .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
@@ -118,6 +125,14 @@ public class SecurityConfig {
             // Límite de solicitudes por IP lo más temprano posible en la cadena,
             // antes de intentar Basic Auth o validar el Bearer JWT.
             .addFilterBefore(rateLimitFilter, SecurityContextHolderFilter.class);
+
+        // S-12 (D+): después de validar el JWT, el corte de sesión de commons (401 SESION_REVOCADA)
+        final RevocacionSesiones revocacion = revocacionSesiones.getIfAvailable();
+        if (revocacion != null) {
+            http.addFilterAfter(new DatosSesionJwtFilter(), BearerTokenAuthenticationFilter.class)
+                .addFilterAfter(new RevocacionSesionFilter(revocacion,
+                    new RevocacionErrorWriter(objectMapper, mensajeSesionRevocada)), DatosSesionJwtFilter.class);
+        }
 
         return http.build();
     }

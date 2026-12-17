@@ -142,6 +142,8 @@ CREATE TABLE IF NOT EXISTS `user` (
   `company_ide` bigint DEFAULT NULL,
   `state_user_id` bigint DEFAULT NULL,
   `person_IDE` bigint DEFAULT NULL,
+  -- S-12: corte de sesiones (V15 de ms-security-util); lo lee el respaldo JDBC de la revocación
+  `revocado_hasta_ms` bigint DEFAULT NULL,
   PRIMARY KEY (`ide_user`),
   UNIQUE KEY `username_UNIQUE` (`username`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3;

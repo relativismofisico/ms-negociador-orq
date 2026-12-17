@@ -20,7 +20,11 @@ public class SecurityErrorResponse {
     private final int status;
     private final String error;
     private final String codigo;
+    /** S-12: clave común del plan para {@code SESION_REVOCADA} (solo en ese 401 y en su 503; si no, se omite). */
+    private final String code;
     private final String mensaje;
+    /** S-12: clave común del plan para el texto del 401 de revocación (solo ahí; si no, se omite). */
+    private final String message;
     private final String path;
     private final List<String> detalles;
 }

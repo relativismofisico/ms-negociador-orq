@@ -198,6 +198,21 @@ logging:
     org.springframework.web.servlet.mvc.method.annotation.HttpEntityMethodProcessor: INFO
     org.springframework.security: DEBUG
 
+# S-12 (diseño D+): revocación de sesiones de ms-commons-util 0.7.0. Copia local de cortes alimentada por la difusión
+# de seguridad.sesion-revocada (sin grupo de consumidores), el GET a Redis de cada token con timeout de 100 ms (J-21) y
+# la reconciliación desde Redis o, con Redis caído, desde la base compartida (user.revocado_hasta_ms). Token de
+# usuario sin uid o emitido hasta el corte: 401 SESION_REVOCADA. El escritor es solo de security.
+revocacion:
+  enabled: ${REVOCACION_ENABLED:true}
+  topic: ${REVOCACION_TOPIC:seguridad.sesion-revocada}
+  vida-maxima: ${REVOCACION_VIDA_MAXIMA:25h}
+  # texto del 401 SESION_REVOCADA (el del plan S-12, el mismo de security y registro)
+  mensaje-sesion-revocada: ${REVOCACION_MENSAJE_SESION_REVOCADA:Tu sesión fue cerrada. Vuelve a iniciar sesión.}
+  cortocircuito:
+    timeout: ${REVOCACION_REDIS_TIMEOUT:100ms}
+  respaldo-jdbc:
+    enabled: ${REVOCACION_RESPALDO_JDBC_ENABLED:true}
+
 # Log de auditoría (ms-commons-util → ms-auditoria-util), publicado por el outbox. auditoria.enabled=false lo apaga.
 auditoria:
   topic: ${AUDITORIA_TOPIC:auditoria.accion}
