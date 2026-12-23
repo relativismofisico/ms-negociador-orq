@@ -50,3 +50,13 @@ security:
       - OPERARIO
       - EMPRESA
       - FONDEADOR
+
+server:
+  # L-41 b (J-75): sin valor por defecto; si falta o está vacía, ProxiesInternosObligatoriosConfig impide el arranque.
+  tomcat:
+    remoteip:
+      internal-proxies: ${PROXIES_INTERNOS:}
+
+# L-41 b: exige PROXIES_INTERNOS (ver server.tomcat.remoteip.internal-proxies).
+ip-cliente:
+  proxies-internos-obligatorio: true

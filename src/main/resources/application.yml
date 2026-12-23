@@ -1,4 +1,14 @@
 server:
+  # J-75 (decisión de John, 2026-12-23), igual que registro (J-71): IP del cliente resuelta por Tomcat (RemoteIpValve),
+  # antes que cualquier filtro. Solo acepta X-Forwarded-For si la conexión viene de un proxy de confianza (internal-proxies)
+  # y toma la primera IP que no sea de confianza leyendo de derecha a izquierda; esa IP queda en getRemoteAddr(), que es lo
+  # único que lee ms-commons-util 0.7.2 (rate limit, auditoría, MDC). PROXIES_INTERNOS es una regex de Tomcat: en DEV solo
+  # el loopback (::1 también en su forma larga); en QA y prod, el rango del balanceador, obligatorio (L-41 b).
+  forward-headers-strategy: native
+  tomcat:
+    remoteip:
+      remote-ip-header: x-forwarded-for
+      internal-proxies: ${PROXIES_INTERNOS:127\.0\.0\.1|::1|0:0:0:0:0:0:0:1}
   port: 8083
 
 spring:
