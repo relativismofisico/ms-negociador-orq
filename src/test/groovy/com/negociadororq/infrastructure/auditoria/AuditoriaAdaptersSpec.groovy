@@ -54,10 +54,13 @@ class AuditoriaAdaptersSpec extends Specification {
         contexto.requestIdActual() == "req-9"
     }
 
-    def "contexto con request y JWT: USUARIO con su rol e IP de X-Forwarded-For"() {
+    def "contexto con request y JWT: USUARIO con su rol e IP de la conexión (no la cabecera)"() {
         given:
+        // commons 0.7.2 (J-75): la IP sale de getRemoteAddr(), donde la válvula de Tomcat ya dejó la del cliente;
+        // una X-Forwarded-For que llegue cruda hasta aquí se ignora
         def request = new MockHttpServletRequest()
-        request.addHeader("X-Forwarded-For", "10.0.0.7")
+        request.remoteAddr = "10.0.0.7"
+        request.addHeader("X-Forwarded-For", "198.51.100.66")
         RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request))
         SecurityContextHolder.context.authentication = new UsernamePasswordAuthenticationToken(
                 "op1", null, [new SimpleGrantedAuthority("OPERARIO")])
