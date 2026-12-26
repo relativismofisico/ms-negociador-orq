@@ -37,6 +37,13 @@ public class AuditoriaNegociacionService {
     /** Fase 28d (A2): acción de auditoría de la devolución exacta de esos cupos. */
     public static final String CUPOS_REVERTIDOS = "CUPOS_REVERTIDOS";
 
+    /** D-16 (J-135): acción de auditoría de la liberación exacta de los cupos de una factura al conciliar su pago. */
+    public static final String CUPOS_LIBERADOS_PAGO = "CUPOS_LIBERADOS_PAGO";
+    /** D-16 (J-135): acción de auditoría de un pago conciliado que no libera nada (ya revertida o ya pagada). */
+    public static final String PAGO_CONCILIADO_IGNORADO = "PAGO_CONCILIADO_IGNORADO";
+    /** D-16: proceso que figura como actor (el pago llega por Kafka, sin request). */
+    static final String PROCESO_PAGO = "PAGO_CONCILIADO";
+
     private final AuditoriaOutputPort auditoria;
     private final ContextoAuditoriaOutputPort contexto;
 
@@ -82,6 +89,44 @@ public class AuditoriaNegociacionService {
                 .detalle("idNegociacion", negociacionId)
                 .detalle("camino", camino)
                 .detalle("cupos", cupos)
+                .build());
+    }
+
+    /**
+     * D-16 (J-135): {@code CUPOS_LIBERADOS_PAGO}, dentro de la transacción MySQL de la liberación (queda atómico con
+     * ella).
+     *
+     * @param negociacionId negociación
+     * @param cufe          factura
+     * @param cupos         cuántos cupos se liberaron
+     */
+    public void cuposLiberadosPago(final String negociacionId, final String cufe, final int cupos) {
+        auditoria.registrar(AuditoriaAccionEvent.builder()
+                .accion(CUPOS_LIBERADOS_PAGO)
+                .entidad(EntidadTipo.FACTURA, cufe)
+                .actor(AuditoriaActor.sistema(PROCESO_PAGO))
+                .canal(Canal.KAFKA)
+                .estados(ReversionExactaService.COMPLETADA, PagoConciliadoService.PAGADA)
+                .detalle("idNegociacion", negociacionId)
+                .detalle("cupos", cupos)
+                .build());
+    }
+
+    /**
+     * D-16 (J-135): {@code PAGO_CONCILIADO_IGNORADO}: el pago llegó pero no se liberó nada.
+     *
+     * @param negociacionId negociación
+     * @param cufe          factura
+     * @param motivo        YA_REVERTIDA o YA_PAGADA
+     */
+    public void pagoConciliadoIgnorado(final String negociacionId, final String cufe, final String motivo) {
+        auditoria.registrar(AuditoriaAccionEvent.builder()
+                .accion(PAGO_CONCILIADO_IGNORADO)
+                .entidad(EntidadTipo.FACTURA, cufe)
+                .actor(AuditoriaActor.sistema(PROCESO_PAGO))
+                .canal(Canal.KAFKA)
+                .detalle("idNegociacion", negociacionId)
+                .detalle("motivo", motivo)
                 .build());
     }
 
