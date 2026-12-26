@@ -288,16 +288,115 @@ class CompanyOwnershipGuardSpec extends Specification {
         0 * companyPort.findByNit(_)
     }
 
-    def "exigirActorEsLlamador: ADMINISTRADOR bypasa sin resolver nada"() {
+    // ── S-34 (J-129): ADMINISTRADOR con un operador de la empresa actuante ─────
+
+    def "S-34 ADMINISTRADOR con un operador de la misma empresa actuante pasa"() {
+        given:
+        autenticar("admin", "ADMINISTRADOR")
+        companyPort.findByNit("NIT-A") >> Optional.of(new Company(ideCompany: PROPIA, nit: "NIT-A"))
+        userPort.findByUsername("op-a") >> Optional.of(User.builder().companyIde(PROPIA).build())
+
+        when:
+        guard.exigirActorEsLlamador("NIT-A", "op-a")
+
+        then:
+        noExceptionThrown()
+    }
+
+    def "S-34 ADMINISTRADOR con el operador de OTRA empresa -> el mismo 403 que los demás"() {
+        given:
+        autenticar("admin", "ADMINISTRADOR")
+        companyPort.findByNit("NIT-A") >> Optional.of(new Company(ideCompany: PROPIA, nit: "NIT-A"))
+        userPort.findByUsername("op-b") >> Optional.of(User.builder().companyIde(AJENA).build())
+
+        when:
+        guard.exigirActorEsLlamador("NIT-A", "op-b")
+
+        then:
+        def e = thrown(AccionNoPermitidaException)
+        e.message == "No tiene permisos para operar sobre esta empresa."
+    }
+
+    def "S-34 ADMINISTRADOR con empresa pendiente: su propio operador pasa la guarda; el de otra empresa no"() {
+        given: "la empresa pendiente existe por NIT; su estado lo valida después el servicio"
+        autenticar("admin", "ADMINISTRADOR")
+        companyPort.findByNit("NIT-PEND") >> Optional.of(new Company(ideCompany: 777L, nit: "NIT-PEND"))
+        userPort.findByUsername("op-pend") >> Optional.of(User.builder().companyIde(777L).build())
+        userPort.findByUsername("op-b") >> Optional.of(User.builder().companyIde(AJENA).build())
+
+        when:
+        guard.exigirActorEsLlamador("NIT-PEND", "op-pend")
+
+        then:
+        noExceptionThrown()
+
+        when: "el operador de una empresa aprobada contra el cupo de la pendiente"
+        guard.exigirActorEsLlamador("NIT-PEND", "op-b")
+
+        then:
+        thrown(AccionNoPermitidaException)
+    }
+
+    def "S-34 ADMINISTRADOR: empresa actuante inexistente, operador inexistente o sin operador -> 403 (#caso)"() {
+        given:
+        autenticar("admin", "ADMINISTRADOR")
+        companyPort.findByNit("NIT-A") >> Optional.of(new Company(ideCompany: PROPIA, nit: "NIT-A"))
+        companyPort.findByNit("NIT-X") >> Optional.empty()
+        userPort.findByUsername("op-a") >> Optional.of(User.builder().companyIde(PROPIA).build())
+        userPort.findByUsername(_) >> Optional.empty()
+
+        when:
+        guard.exigirActorEsLlamador(nit, operador)
+
+        then:
+        thrown(AccionNoPermitidaException)
+
+        where:
+        caso                     | nit     | operador
+        "empresa inexistente"    | "NIT-X" | "op-a"
+        "operador inexistente"   | "NIT-A" | "fantasma"
+        "sin operador"           | "NIT-A" | null
+    }
+
+    def "S-34 ADMINISTRADOR: el resto de las guardas sigue igual (bypass sin resolver nada)"() {
         given:
         autenticar("admin", "ADMINISTRADOR")
 
         when:
-        guard.exigirActorEsLlamador("NIT-B", "op-b")
+        guard.exigirEmpresaPropia(AJENA)
+        guard.exigirParteDeOfertaIndirecta(1L, 2L, 3L)
+        guard.exigirFondeadorDeOferta(9L)
 
         then:
         noExceptionThrown()
-        0 * companyPort.findByNit(_)
-        0 * userPort.findByUsername(_)
+        0 * companyPort._
+        0 * userPort._
+        0 * indirectFunderOfferPort._
+    }
+
+    def "S-34 los demás roles no cambian: EMPRESA y OPERARIO se comparan con la empresa del llamador (#rol)"() {
+        given:
+        autenticar(usuario, rol)
+        userPort.findByUsername(usuario) >> Optional.of(User.builder().companyIde(PROPIA).build())
+        companyPort.findByNit("NIT-A") >> Optional.of(new Company(ideCompany: PROPIA, nit: "NIT-A"))
+        userPort.findByUsername("op-a") >> Optional.of(User.builder().companyIde(PROPIA).build())
+        userPort.findByUsername("op-b") >> Optional.of(User.builder().companyIde(AJENA).build())
+
+        when:
+        guard.exigirActorEsLlamador("NIT-A", "op-a")
+
+        then:
+        noExceptionThrown()
+
+        when:
+        guard.exigirActorEsLlamador("NIT-A", "op-b")
+
+        then:
+        thrown(AccionNoPermitidaException)
+
+        where:
+        rol        | usuario
+        "EMPRESA"  | "NIT-A"
+        "OPERARIO" | "op-a"
     }
 }
