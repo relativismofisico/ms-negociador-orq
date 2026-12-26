@@ -162,13 +162,18 @@ INSERT IGNORE INTO company (ide_company, name_company, nit, phone_company, email
   (7005,'Karate Ajena','KARATE-AJENA','3000000012','x@k.test',0),
   (7006,'Karate Pagadora B','KARATE-PAYERB','3000000013','pb@k.test',0),
   -- Fase 28d (P-21): proveedor de los Karate de A5, A5b y P12 (portado de _e2e-infra/seed/ms-registroempresa-neg.sql)
-  (7008,'Karate Pagadora D','KARATE-PAYERD','3000000015','pd@k.test',0);
+  (7008,'Karate Pagadora D','KARATE-PAYERD','3000000015','pd@k.test',0),
+  -- S-34 (J-129): proveedor del endoso real NEG-END-CUFE (post-seed.mongo.js), con los mismos ids que en
+  -- _e2e-infra/seed/ms-consultasFacturas-neg.sql. El ADMINISTRADOR ya no se salta la guarda: la empresa actuante debe
+  -- existir y el operador (su usuario empresa) debe ser de ella.
+  (9301,'Karate CF Proveedor','KARATE-CF-PROV','3009301000','prov@cf.test',0);
 
 INSERT IGNORE INTO user (ide_user, username, password, create_time, company_ide, person_IDE, rol_user_IDE, state_user_id) VALUES
   (7203,'KARATE-FUNDER','no-auth',NOW(6),7003,NULL,2,1),
   (7204,'KARATE-DESTINO','no-auth',NOW(6),7004,NULL,2,1),
   (7205,'KARATE-AJENA','no-auth',NOW(6),7005,NULL,2,1),
   (7206,'KARATE-PAYERB','no-auth',NOW(6),7006,NULL,2,1),
+  (9301,'KARATE-CF-PROV','no-auth',NOW(6),9301,NULL,2,1),
   (7208,'KARATE-PAYERD','no-auth',NOW(6),7008,NULL,2,1);
 
 INSERT IGNORE INTO person (IDE, firts_name, firts_lastname, phone, email, document_number) VALUES
