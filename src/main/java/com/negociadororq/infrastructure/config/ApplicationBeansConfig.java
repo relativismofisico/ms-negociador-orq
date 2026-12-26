@@ -291,6 +291,25 @@ public class ApplicationBeansConfig {
     }
 
     /**
+     * D-16 (J-135): liberación exacta de cupos al conciliar el pago (reserva LIBERADA).
+     *
+     * @param operacionPendienteOutputPort {@code operacion_pendiente}
+     * @param reversionExactaService       devoluciones exactas y revisión manual
+     * @param transactionOperations        transacción MySQL
+     * @param auditoriaNegociacionService  auditoría (outbox JDBC)
+     * @return el servicio
+     */
+    @Bean
+    public com.negociadororq.application.service.PagoConciliadoService pagoConciliadoService(
+            final OperacionPendienteOutputPort operacionPendienteOutputPort,
+            final ReversionExactaService reversionExactaService,
+            final TransactionOperations transactionOperations,
+            final AuditoriaNegociacionService auditoriaNegociacionService) {
+        return new com.negociadororq.application.service.PagoConciliadoService(operacionPendienteOutputPort,
+                reversionExactaService, transactionOperations, auditoriaNegociacionService);
+    }
+
+    /**
      * Fase 28d (A2): plantillas A y B de la reversión por el outbox JDBC (en la transacción de la reversión).
      *
      * @param correoTransaccionalOutputPort outbox JDBC

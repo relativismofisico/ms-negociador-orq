@@ -135,7 +135,13 @@ public class ReversionExactaService {
         return Resultado.YA_REVERTIDA;
     }
 
-    private void devolver(final DescuentoCupos.Descuento d) {
+    /**
+     * Devuelve un cupo exactamente, con tope en el techo (J-10, P-22). Sin transacción propia: la abre quien llama. D-16
+     * (J-135): también la usa {@link PagoConciliadoService}, con el mismo comportamiento.
+     *
+     * @param d cupo y monto a devolver
+     */
+    void devolver(final DescuentoCupos.Descuento d) {
         switch (d.tipo()) {
             case OPERADOR -> cupos.revertirCupoUsuario(d.a(), d.monto());
             case EMPRESA -> cupos.revertirCupoEmpresaEnTransaccionActual(d.a(), d.monto());

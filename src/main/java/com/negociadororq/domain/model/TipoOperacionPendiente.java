@@ -18,5 +18,7 @@ public enum TipoOperacionPendiente {
     LIQUIDACION_CANCELADA,
     /** Fase 28d (A5b): reversión de una creación cuya factura ya tenía otra negociación viva; sin plantilla A (el
      * cliente recibe el error FACTURA_CON_NEGOCIACION_VIVA en la misma respuesta). */
-    NEGOCIACION_VIVA
+    NEGOCIACION_VIVA,
+    /** D-16 (J-135): liberación de cupos por pago conciliado sin registro de lo descontado (queda en REVISION_MANUAL). */
+    PAGO_CONCILIADO
 }

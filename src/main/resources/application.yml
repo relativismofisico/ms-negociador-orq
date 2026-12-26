@@ -75,6 +75,8 @@ topics:
   liquidacion-fallida: liquidacion.fallida
   # Fase 28d (P-19): cambio del cupo por proveedor de una oferta indirecta (outbox de ms-registroempresa-neg)
   cupo-oferta-indirecta: cupoOfertaIndirectaCambiadaTopic
+  # D-16 (J-135): pago conciliado (reserva LIBERADA) de ms-postliquidacion-util; libera los cupos de la factura
+  pago-conciliado: ${TOPIC_PAGO_CONCILIADO:pago.conciliado}
 
 negociacion:
   dias-minimos-vencimiento: 10
