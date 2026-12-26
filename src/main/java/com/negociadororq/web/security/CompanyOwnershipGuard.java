@@ -29,7 +29,8 @@ import org.springframework.stereotype.Component;
  *
  * <p>La empresa del llamador se resuelve por {@code user.company_ide} (no por el
  * NIT del {@code sub}): el {@code sub} de un OPERARIO es su username, no el NIT.
- * ADMINISTRADOR pasa siempre (Integrity opera en nombre de cualquiera).</p>
+ * ADMINISTRADOR pasa siempre (Integrity opera en nombre de cualquiera), salvo en
+ * {@link #exigirActorEsLlamador(String, String)} (S-34).</p>
  *
  * <p>{@link #exigirActorEsLlamador(String, String)} cierra además la suplantación
  * en el flujo transaccional (negociar / endoso / OTP): esos endpoints toman la
@@ -105,14 +106,17 @@ public class CompanyOwnershipGuard {
      * La empresa actuante y el operador declarados en el body deben pertenecer a
      * la empresa del llamador. Para {@code POST /negociar/factura},
      * {@code POST /negociaciones/{id}/endosos}, {@code solicitar-otp} y
-     * {@code confirmar-otp}. ADMINISTRADOR pasa.
+     * {@code confirmar-otp}. ADMINISTRADOR no tiene empresa propia, pero tampoco puede mezclar empresas (S-34,
+     * J-129): el operador declarado debe pertenecer a la empresa actuante; si no, el mismo 403.
      *
      * @param rutActorNit     NIT de la empresa actuante (rutEmpresa / rutActor del body)
      * @param rutOperadorUser username del operador (rutOperador del body)
-     * @throws AccionNoPermitidaException (→ 403) si actor u operador no son de la empresa del llamador.
+     * @throws AccionNoPermitidaException (→ 403) si actor u operador no son de la empresa del llamador, o, con
+     *         ADMINISTRADOR, si la empresa actuante no existe o el operador no es de ella.
      */
     public void exigirActorEsLlamador(final String rutActorNit, final String rutOperadorUser) {
         if (esAdministrador()) {
+            exigirOperadorDeLaEmpresaActuante(rutActorNit, rutOperadorUser);
             return;
         }
         final Long empresaLlamador = empresaDelLlamador();
@@ -132,6 +136,22 @@ public class CompanyOwnershipGuard {
                 .orElse(null);
         if (empresaOperador == null || !empresaOperador.equals(empresaLlamador)) {
             denegar(empresaLlamador, empresaOperador);
+        }
+    }
+
+    /**
+     * S-34 (J-129): con ADMINISTRADOR, el operador declarado debe pertenecer a la empresa actuante, para que no se
+     * negocie con el operador de una empresa contra el cupo de otra. El estado de la empresa lo valida el servicio.
+     */
+    private void exigirOperadorDeLaEmpresaActuante(final String rutActorNit, final String rutOperadorUser) {
+        final Long empresaActor = companyPort.findByNit(rutActorNit)
+                .map(Company::getIdeCompany)
+                .orElse(null);
+        final Long empresaOperador = userPort.findByUsername(rutOperadorUser)
+                .map(User::getCompanyIde)
+                .orElse(null);
+        if (empresaActor == null || !empresaActor.equals(empresaOperador)) {
+            denegar(empresaActor, empresaOperador);
         }
     }
 
